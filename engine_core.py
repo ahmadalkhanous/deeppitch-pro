@@ -13,8 +13,7 @@ import numpy as np
 from scipy.stats import poisson
 
 
-# الاعتماد على نموذج Dixon-Coles المعاير بـ Elo و Form بدون خلط بيانات تدريبية عشوائية
-_ML_MODEL = None
+
 
 
 # -------------------------------------------------------------------------
@@ -121,13 +120,21 @@ def _dixon_coles_tau(h: int, a: int, lam: float, mu: float, rho: float = -0.11) 
     return 1.0
 
 
+LEAGUE_RHO_CALIBRATION = {
+    "SA": -0.125, "FL1": -0.12, "PD": -0.115, "CAF": -0.12,
+    "PL": -0.105, "UCL": -0.105, "ACL": -0.105, "UNL": -0.11,
+    "BL1": -0.09, "DED": -0.085, "PPL": -0.11, "TSL": -0.10
+}
+
+
 def compute_fixture_probabilities(
     home_att: float, home_def: float, away_att: float, away_def: float,
     home_elo: float = 1500.0, away_elo: float = 1500.0,
     home_form: list = None, away_form: list = None,
-    home_adv_mult: float = 1.20, max_goals: int = 5
+    home_adv_mult: float = 1.20, max_goals: int = 6,
+    league_code: str = "PL"
 ) -> dict:
-    """حساب مصفوفة الاحتمالات الدقيقة عبر ديكسون-كولز ودمج الزخم والـ Elo ونموذج ML"""
+    """حساب مصفوفة الاحتمالات الدقيقة عبر ديكسون-كولز المعاير لكل بطولة مع دمج Elo و Form"""
     home_form = home_form or ["W", "D", "W", "L", "W"]
     away_form = away_form or ["D", "W", "L", "W", "D"]
 
@@ -146,11 +153,13 @@ def compute_fixture_probabilities(
     lambda_home = max(0.35, min(4.2, lambda_home))
     mu_away = max(0.25, min(3.6, mu_away))
 
+    rho_val = LEAGUE_RHO_CALIBRATION.get((league_code or "PL").upper(), -0.11)
+
     matrix = np.zeros((max_goals + 1, max_goals + 1))
     for h in range(max_goals + 1):
         for a in range(max_goals + 1):
             base_p = poisson.pmf(h, lambda_home) * poisson.pmf(a, mu_away)
-            tau = _dixon_coles_tau(h, a, lambda_home, mu_away, rho=-0.11)
+            tau = _dixon_coles_tau(h, a, lambda_home, mu_away, rho=rho_val)
             matrix[h, a] = base_p * tau
 
     matrix /= np.sum(matrix)
@@ -159,32 +168,11 @@ def compute_fixture_probabilities(
     p_draw = float(np.sum(np.diag(matrix))) * 100.0
     p_away = float(np.sum(np.triu(matrix, 1))) * 100.0
 
-    # دمج ذكي مع نموذج التعلم الآلي (80% ديكسون-كولز + 20% Random Forest) إن توفر
-    if _ML_MODEL is not None:
-        try:
-            X_feat = np.array([[
-                home_elo - away_elo,
-                form_pts_h - form_pts_a,
-                home_att * away_def,
-                away_att * home_def,
-                home_adv_mult
-            ]])
-            ml_probs = _ML_MODEL.predict_proba(X_feat)[0]  # [Away, Draw, Home]
-            if len(ml_probs) == 3:
-                p_away = 0.82 * p_away + 0.18 * (ml_probs[0] * 100.0)
-                p_draw = 0.82 * p_draw + 0.18 * (ml_probs[1] * 100.0)
-                p_home = 0.82 * p_home + 0.18 * (ml_probs[2] * 100.0)
-                tot_p = p_home + p_draw + p_away
-                p_home, p_draw, p_away = (p_home / tot_p) * 100.0, (p_draw / tot_p) * 100.0, (p_away / tot_p) * 100.0
-        except Exception:
-            pass
-
     p_over_25 = float(np.sum([matrix[h, a] for h in range(max_goals + 1) for a in range(max_goals + 1) if (h + a) > 2.5])) * 100.0
     p_under_25 = 100.0 - p_over_25
     p_btts_yes = float(np.sum([matrix[h, a] for h in range(1, max_goals + 1) for a in range(1, max_goals + 1)])) * 100.0
     p_btts_no = 100.0 - p_btts_yes
 
-    # اختيار النتيجة الأكثر اتساقاً مع الكفة الراجحة وأعلى احتمالية في المصفوفة
     candidates = []
     for h in range(4):
         for a in range(4):
@@ -278,9 +266,7 @@ def evaluate_tactical_edge(
 # 4. محرك المواجهات المباشرة الموحد (متوافق مع الواجهة الأمامية والخلفية)
 # -------------------------------------------------------------------------
 def generate_h2h_history(home_short: str, away_short: str, home_elo: float, away_elo: float) -> dict:
-    seed_str = f"{min(home_short, away_short)}_{max(home_short, away_short)}"
-    seed = int(hashlib.md5(seed_str.encode()).hexdigest()[:7], 16)
-
+    """مؤشر تكافؤ رقمي مبدئي (Elo) بدون اختلاق نتائج مباريات وهمية، يُستبدل تلقائياً بالـ H2H الحقيقي عند فتح البطاقة"""
     elo_diff = home_elo - away_elo
     p_h = max(0.16, min(0.68, 0.40 + (elo_diff / 850.0)))
     p_a = max(0.16, min(0.68, 0.35 - (elo_diff / 850.0)))
@@ -294,70 +280,68 @@ def generate_h2h_history(home_short: str, away_short: str, home_elo: float, away
             a_wins = 6 - h_wins
     draws = max(0, 6 - (h_wins + a_wins))
 
-    years = ["محاكاة 1", "محاكاة 2", "محاكاة 3", "محاكاة 4", "محاكاة 5", "محاكاة 6"]
-    outcomes = (["W"] * h_wins) + (["D"] * draws) + (["L"] * a_wins)
-
-    state = seed
-    shuffled = []
-    while outcomes:
-        state = (state * 1103515245 + 12345) & 0x7fffffff
-        idx = state % len(outcomes)
-        shuffled.append(outcomes.pop(idx))
-
-    total_goals = 0
-    recent_matches = []
-    for i, res in enumerate(shuffled[:5]):
-        if res == "W":
-            gh, ga = (2, 1) if (i % 2 == 0) else (2, 0)
-        elif res == "L":
-            gh, ga = (1, 2) if (i % 2 == 0) else (0, 1)
-        else:
-            gh, ga = (1, 1) if (i % 2 == 0) else (2, 2)
-
-        total_goals += (gh + ga)
-        recent_matches.append({
-            "season": years[i],
-            "date": years[i],
-            "score": f"{gh} - {ga}",
-            "winner": res,
-            "res": res
-        })
-
-    avg_goals = round(total_goals / max(1, len(recent_matches)), 1)
-
     if h_wins >= 4:
-        streak_text = f"تقدير إحصائي (Elo): تفوق متوقع لـ {home_short} في {h_wins} من أصل 6 مواجهات افتراضية."
+        streak_text = f"مؤشر القوة التكتيكي (Elo): تفوق رقمي واضح لصالح {home_short}."
     elif a_wins >= 4:
-        streak_text = f"تقدير إحصائي (Elo): أفضلية واضحة لـ {away_short} في {a_wins} من أصل 6 مواجهات افتراضية."
+        streak_text = f"مؤشر القوة التكتيكي (Elo): أفضلية رقمية واضحة لصالح {away_short}."
     elif draws >= 3:
-        streak_text = "تقدير إحصائي (Elo): تقارب كبير يرجّح التعادل في نصف المواجهات الافتراضية."
+        streak_text = "مؤشر القوة التكتيكي (Elo): تقارب كبير يرجّح صراعاً متكافئاً."
     else:
-        streak_text = f"تقدير إحصائي (Elo): تكافؤ رقمي ({h_wins} لصالح {home_short} مقابل {a_wins} لـ {away_short})."
+        streak_text = f"مؤشر القوة التكتيكي (Elo): توازن نسبي بين {home_short} و {away_short}."
 
     return {
+        "is_real": False,
         "home_wins": h_wins,
         "draws": draws,
         "away_wins": a_wins,
         "total": 6,
-        "avg_goals": avg_goals,
+        "avg_goals": 0,
         "streak": streak_text,
         "streak_text": streak_text,
-        "recent_matches": recent_matches
+        "recent_matches": []
     }
-
-
-# -------------------------------------------------------------------------
-# 5. محاكي نهاية الموسم (Monte Carlo) المتكيف مع قواعد كل دوري و UCL
-# -------------------------------------------------------------------------
 # -------------------------------------------------------------------------
 # 5. محاكي نهاية الموسم (Monte Carlo) الموحد للدوريات والمجموعات والبطولات القارية
 # -------------------------------------------------------------------------
+def _build_balanced_remaining_pairs(indices: list, rem_counts: np.ndarray):
+    """توليد أزواج المباريات المتبقية بين أندية المجموعة/الدوري بحيث تتساوى الانتصارات والخسائر رياضياً"""
+    rem_map = {idx: int(rem_counts[idx]) for idx in indices if int(rem_counts[idx]) > 0}
+    home_cnt = {idx: 0 for idx in indices}
+    pair_cnt = {}
+    pairs = []
+
+    while True:
+        active = [idx for idx, r in rem_map.items() if r > 0]
+        if len(active) < 2:
+            break
+        active.sort(key=lambda idx: rem_map[idx], reverse=True)
+        u = active[0]
+        candidates = active[1:]
+        candidates.sort(key=lambda v: (pair_cnt.get((min(u, v), max(u, v)), 0), -rem_map[v]))
+        v = candidates[0]
+
+        if home_cnt[u] <= home_cnt[v]:
+            h, a = u, v
+        else:
+            h, a = v, u
+
+        pairs.append((h, a))
+        home_cnt[h] += 1
+        pk = (min(u, v), max(u, v))
+        pair_cnt[pk] = pair_cnt.get(pk, 0) + 1
+        rem_map[u] -= 1
+        rem_map[v] -= 1
+
+    return pairs
+
+
 def simulate_season_outcomes(
     league_code: str,
     standings_data: list,
     num_sims: int = 1500,
     competition_rules: dict = None
 ) -> list:
+    """محاكي مونت كارلو (1,500 موسم) بمحاكاة مباريات ثنائية متوازنة رياضياً (Poisson Pairwise Simulation)"""
     if not standings_data or len(standings_data) < 4:
         return []
 
@@ -379,14 +363,12 @@ def simulate_season_outcomes(
             t_games = int(eng_rules.get("total_games", (total_teams - 1) * 2))
 
         rem_games = max(0, t_games - played_raw)
+        gf_val = float(t.get("gf", 0))
+        ga_val = float(t.get("ga", 0))
 
-        if played_raw > 0:
-            gf_rate = max(0.45, float(t.get("gf", 0)) / played_raw)
-            ga_rate = max(0.45, float(t.get("ga", 0)) / played_raw)
-            pts_rate = float(t.get("points", 0)) / played_raw
-        else:
-            # معدلات متوازنة قبل انطلاق أول جولة في الموسم
-            gf_rate, ga_rate, pts_rate = 1.35, 1.35, 1.35
+        # تنعيم بايزي خفيف لمنع التطرف في بداية الموسم
+        gf_rate = (gf_val + 4.0) / (played_raw + 3.0)
+        ga_rate = (ga_val + 4.0) / (played_raw + 3.0)
 
         teams_data.append({
             "name": t.get("raw_name") or t.get("team_name") or t.get("short_name", "Team"),
@@ -400,9 +382,8 @@ def simulate_season_outcomes(
             "current_gd": int(t.get("gd") or 0),
             "played": played_raw,
             "remaining": rem_games,
-            "gf_rate": gf_rate,
-            "ga_rate": ga_rate,
-            "pts_rate": pts_rate,
+            "gf_rate": max(0.45, gf_rate),
+            "ga_rate": max(0.45, ga_rate),
             "champ_wins": 0,
             "top4_wins": 0,
             "rel_drops": 0,
@@ -414,7 +395,10 @@ def simulate_season_outcomes(
     rem_arr = np.array([t["remaining"] for t in teams_data], dtype=int)
     gf_rates = np.array([t["gf_rate"] for t in teams_data], dtype=float)
     ga_rates = np.array([t["ga_rate"] for t in teams_data], dtype=float)
-    pts_rates = np.array([t["pts_rate"] for t in teams_data], dtype=float)
+
+    league_avg = max(1.05, float(np.mean(gf_rates)))
+    att_str = np.clip(gf_rates / league_avg, 0.55, 2.2)
+    def_str = np.clip(ga_rates / league_avg, 0.55, 2.0)
 
     group_map = {}
     group_order_keys = []
@@ -425,25 +409,48 @@ def simulate_season_outcomes(
             group_order_keys.append(g_key)
         group_map[g_key].append(idx)
 
-    # مولد عشوائي معزول وآمن للخيوط المتعددة وثابت لنفس حالة جدول الترتيب
-    seed_src = f"{code}_{int(np.sum(cur_pts))}_{int(np.sum(rem_arr))}_{total_teams}"
+    # بناء جدول المباريات المتبقية المتوازنة داخل كل مجموعة/دوري
+    all_pairs = []
+    for g_key in group_order_keys:
+        all_pairs.extend(_build_balanced_remaining_pairs(group_map[g_key], rem_arr))
+
+    seed_src = f"v2_{code}_{int(np.sum(cur_pts))}_{int(np.sum(rem_arr))}_{total_teams}"
     seed_val = int(hashlib.md5(seed_src.encode()).hexdigest()[:8], 16)
     rng = np.random.default_rng(seed_val)
 
-    for _ in range(num_sims):
-        has_rem = rem_arr > 0
-        sim_gf = np.where(has_rem, rng.poisson(lam=np.maximum(0.1, gf_rates * rem_arr)), 0)
-        sim_ga = np.where(has_rem, rng.poisson(lam=np.maximum(0.1, ga_rates * rem_arr)), 0)
-        gd_bonus = (sim_gf - sim_ga) * 0.30
+    sim_pts_mat = np.broadcast_to(cur_pts, (num_sims, total_teams)).copy()
+    sim_gd_mat = np.broadcast_to(cur_gd, (num_sims, total_teams)).copy()
 
-        exp_rem_pts = (pts_rates * rem_arr) + gd_bonus
-        noise = np.where(has_rem, rng.normal(0.0, np.sqrt(np.maximum(1, rem_arr)) * 1.05), 0.0)
-        sim_rem_pts = np.where(has_rem, np.clip(np.round(exp_rem_pts + noise), 0, rem_arr * 3), 0.0)
+    if all_pairs:
+        h_idx = np.array([p[0] for p in all_pairs], dtype=int)
+        a_idx = np.array([p[1] for p in all_pairs], dtype=int)
+        lam_h = np.clip(att_str[h_idx] * def_str[a_idx] * league_avg * 1.12, 0.30, 3.8)
+        lam_a = np.clip(att_str[a_idx] * def_str[h_idx] * league_avg * 0.90, 0.25, 3.4)
 
-        final_pts = cur_pts + sim_rem_pts
-        final_gd = cur_gd + (sim_gf - sim_ga)
-        tie_score = final_pts + (final_gd * 0.001) + rng.uniform(0.0, 0.0001, size=total_teams)
+        gh_mat = rng.poisson(lam_h, size=(num_sims, len(all_pairs)))
+        ga_mat = rng.poisson(lam_a, size=(num_sims, len(all_pairs)))
 
+        h_win = gh_mat > ga_mat
+        a_win = ga_mat > gh_mat
+        draw_m = gh_mat == ga_mat
+
+        h_pts_add = np.where(h_win, 3.0, np.where(draw_m, 1.0, 0.0))
+        a_pts_add = np.where(a_win, 3.0, np.where(draw_m, 1.0, 0.0))
+        gd_diff = (gh_mat - ga_mat).astype(float)
+
+        for m_i in range(len(all_pairs)):
+            hi, ai = h_idx[m_i], a_idx[m_i]
+            sim_pts_mat[:, hi] += h_pts_add[:, m_i]
+            sim_pts_mat[:, ai] += a_pts_add[:, m_i]
+            sim_gd_mat[:, hi] += gd_diff[:, m_i]
+            sim_gd_mat[:, ai] -= gd_diff[:, m_i]
+
+    tie_noise = rng.uniform(0.0, 0.0001, size=(num_sims, total_teams))
+    tie_mat = sim_pts_mat + (sim_gd_mat * 0.001) + tie_noise
+
+    for sim_i in range(num_sims):
+        tie_score = tie_mat[sim_i]
+        final_pts = sim_pts_mat[sim_i]
         qualified_for_trophy = []
 
         for g_key in group_order_keys:
@@ -493,9 +500,7 @@ def simulate_season_outcomes(
             champ_idx = q_arr[int(np.argmax(ko_score))]
             teams_data[champ_idx]["champ_wins"] += 1
 
-        for i in range(total_teams):
-            teams_data[i]["total_sim_pts"] += final_pts[i]
-
+    mean_sim_pts = np.mean(sim_pts_mat, axis=0)
     results = []
     for g_key in group_order_keys:
         g_list = []
@@ -511,7 +516,7 @@ def simulate_season_outcomes(
                 "crest": t["crest"],
                 "current_pts": t["current_pts"],
                 "played": t["played"],
-                "projected_pts": round(float(t["total_sim_pts"] / num_sims), 1),
+                "projected_pts": round(float(mean_sim_pts[idx]), 1),
                 "champ_pct": round(float((t["champ_wins"] / num_sims) * 100.0), 1),
                 "top4_pct": round(float((t["top4_wins"] / num_sims) * 100.0), 1),
                 "rel_pct": round(float((t["rel_drops"] / num_sims) * 100.0), 1)
@@ -522,4 +527,3 @@ def simulate_season_outcomes(
         results.extend(g_list)
 
     return results
-

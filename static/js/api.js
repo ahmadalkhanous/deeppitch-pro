@@ -147,13 +147,52 @@ async function hydrateDynamicLeagueLogos() {
 }
 
 // تحميل قائمة الدوريات المدعومة وبناء الأزرار
+// ==========================================
+// سلم ترتيب البطولات من الأقوى إلى الأضعف
+// ==========================================
+window.DP_LEAGUE_PRIORITY = [
+  'UCL', // دوري أبطال أوروبا
+  'PL',  // الدوري الإنجليزي الممتاز
+  'PD',  // الدوري الإسباني
+  'SA',  // الدوري الإيطالي
+  'BL1', // الدوري الألماني
+  'FL1', // الدوري الفرنسي
+  'UNL', // دوري الأمم الأوروبية
+  'ACL', // دوري أبطال آسيا للنخبة
+  'CAF', // دوري أبطال أفريقيا
+  'PPL', // الدوري البرتغالي
+  'DED', // الدوري الهولندي
+  'TSL'  // الدوري التركي
+];
+
+window.getLeagueStrengthRank = function(code) {
+  const key = String(code || '').toUpperCase().trim();
+  const idx = window.DP_LEAGUE_PRIORITY.indexOf(key);
+  return idx === -1 ? 999 : idx;
+};
+
+window.sortLeaguesByStrength = function(list, codeSelector) {
+  const arr = Array.isArray(list) ? list.slice() : [];
+  const getCode = typeof codeSelector === 'function' ? codeSelector : (item => item && item.code);
+  return arr.sort((a, b) => {
+    const diff = window.getLeagueStrengthRank(getCode(a)) - window.getLeagueStrengthRank(getCode(b));
+    if (diff !== 0) return diff;
+    const nameA = String((a && a.name) || '');
+    const nameB = String((b && b.name) || '');
+    return nameA.localeCompare(nameB, 'ar');
+  });
+};
+
+// تحميل قائمة الدوريات المدعومة وبناء الأزرار مرتبة من الأقوى للأضعف
 async function loadLeagues() {
   try {
     const data = await fetchWithRetry('/api/leagues');
     const bar = document.getElementById('league-bar');
     if (!bar) return;
 
-    bar.innerHTML = (data.leagues || []).map(l => {
+    const sortedLeagues = window.sortLeaguesByStrength(data.leagues || [], l => l.code);
+
+    bar.innerHTML = sortedLeagues.map(l => {
       const safeCode = window.escapeHtml(l.code);
       const safeName = window.escapeHtml(l.name);
       return `

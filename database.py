@@ -75,12 +75,14 @@ except Exception:
     except Exception:
         SSL_CONTEXT = ssl._create_unverified_context()
 
+_OUTBOUND_HTTP_SEM = threading.Semaphore(24)
+
 
 def get_connection():
     conn = sqlite3.connect(DB_FILE, timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
     except Exception:
         pass
@@ -91,6 +93,7 @@ def init_db():
     with _DB_LOCK:
         conn = get_connection()
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
             cursor = conn.cursor()
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS leagues (
@@ -106,7 +109,8 @@ def init_db():
                 updated_at REAL NOT NULL
             );
             """)
-            cutoff_ts = time.time() - 86400
+            # الإبقاء على الكاش حتى 14 يوماً حتى لا يُحذف الأرشيف وصور اللاعبين عند إعادة التشغيل
+            cutoff_ts = time.time() - (86400 * 14)
             cursor.execute("DELETE FROM api_cache WHERE updated_at < ?;", (cutoff_ts,))
 
             for code, info in LEAGUE_CODES.items():
@@ -119,35 +123,47 @@ def init_db():
     load_persistent_cache_to_ram()
 
 
+MAX_RAM_CACHE_ITEMS = 600
+
+
 def load_persistent_cache_to_ram():
     try:
         with _DB_LOCK:
             conn = get_connection()
             try:
-                rows = conn.execute("SELECT cache_key, payload, updated_at FROM api_cache;").fetchall()
+                rows = conn.execute(
+                    "SELECT cache_key, payload, updated_at FROM api_cache ORDER BY updated_at DESC LIMIT ?;",
+                    (MAX_RAM_CACHE_ITEMS,)
+                ).fetchall()
             finally:
                 conn.close()
+        now = time.time()
         with _CACHE_LOCK:
             for r in rows:
                 _RAM_CACHE[r["cache_key"]] = {
                     "data": json.loads(r["payload"]),
-                    "time": float(r["updated_at"])
+                    "time": float(r["updated_at"]),
+                    "accessed": now
                 }
     except Exception:
         pass
 
 
-MAX_RAM_CACHE_ITEMS = 250
+def _evict_ram_cache_if_needed_locked():
+    if len(_RAM_CACHE) > MAX_RAM_CACHE_ITEMS:
+        lru_keys = sorted(
+            _RAM_CACHE.keys(),
+            key=lambda k: _RAM_CACHE[k].get("accessed", _RAM_CACHE[k].get("time", 0.0))
+        )[:80]
+        for k in lru_keys:
+            _RAM_CACHE.pop(k, None)
 
 
 def save_to_cache(cache_key, data):
     now = time.time()
     with _CACHE_LOCK:
-        _RAM_CACHE[cache_key] = {"data": data, "time": now}
-        if len(_RAM_CACHE) > MAX_RAM_CACHE_ITEMS:
-            oldest_keys = sorted(_RAM_CACHE.keys(), key=lambda k: _RAM_CACHE[k]["time"])[:40]
-            for k in oldest_keys:
-                _RAM_CACHE.pop(k, None)
+        _RAM_CACHE[cache_key] = {"data": data, "time": now, "accessed": now}
+        _evict_ram_cache_if_needed_locked()
     try:
         payload_str = json.dumps(data, ensure_ascii=False)
         with _DB_LOCK:
@@ -165,12 +181,39 @@ def save_to_cache(cache_key, data):
 
 
 def get_from_cache(cache_key, ttl=CACHE_TTL):
+    now = time.time()
     with _CACHE_LOCK:
         entry = _RAM_CACHE.get(cache_key)
-    if entry:
-        is_fresh = (time.time() - entry["time"]) < ttl
-        return entry["data"], is_fresh
+        if entry:
+            entry["accessed"] = now
+            is_fresh = (now - entry["time"]) < ttl
+            return entry["data"], is_fresh
+
+    # Read-Through: إذا طُرد المفتاح من الرام نقرأه من SQLite ونعيده للرام دون إعادة سحب من الإنترنت
+    try:
+        with _DB_LOCK:
+            conn = get_connection()
+            try:
+                row = conn.execute(
+                    "SELECT payload, updated_at FROM api_cache WHERE cache_key = ?;",
+                    (cache_key,)
+                ).fetchone()
+            finally:
+                conn.close()
+        if row:
+            data = json.loads(row["payload"])
+            updated_at = float(row["updated_at"])
+            with _CACHE_LOCK:
+                _RAM_CACHE[cache_key] = {"data": data, "time": updated_at, "accessed": now}
+                _evict_ram_cache_if_needed_locked()
+            is_fresh = (now - updated_at) < ttl
+            return data, is_fresh
+    except Exception:
+        pass
+
     return None, False
+
+
 
 
 def get_all_leagues():
@@ -190,14 +233,15 @@ def fetch_json_fast(url, timeout=5.0):
     for attempt in range(2):
         try:
             req = urllib.request.Request(url, headers=HEADERS)
-            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
-                raw_data = resp.read()
-                if resp.info().get('Content-Encoding') == 'gzip' or (len(raw_data) >= 2 and raw_data[:2] == b'\x1f\x8b'):
-                    try:
-                        raw_data = gzip.decompress(raw_data)
-                    except Exception:
-                        pass
-                return json.loads(raw_data.decode('utf-8', errors='ignore'))
+            with _OUTBOUND_HTTP_SEM:
+                with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
+                    raw_data = resp.read()
+                    if resp.info().get('Content-Encoding') == 'gzip' or (len(raw_data) >= 2 and raw_data[:2] == b'\x1f\x8b'):
+                        try:
+                            raw_data = gzip.decompress(raw_data)
+                        except Exception:
+                            pass
+                    return json.loads(raw_data.decode('utf-8', errors='ignore'))
         except urllib.error.HTTPError as he:
             print(f"⚠️ [HTTP {he.code}] فشل الطلب: {url}")
             if attempt == 0:
@@ -208,18 +252,134 @@ def fetch_json_fast(url, timeout=5.0):
                 time.sleep(0.2)
     return None
 
-def generate_form_from_pts(pts_per_game):
-    if pts_per_game >= 2.2:
-        return ["W", "W", "W", "D", "W"]
-    elif pts_per_game >= 1.8:
-        return ["W", "W", "D", "W", "L"]
-    elif pts_per_game >= 1.4:
-        return ["W", "D", "W", "L", "D"]
-    elif pts_per_game >= 1.1:
-        return ["L", "W", "D", "L", "W"]
-    elif pts_per_game >= 0.8:
-        return ["D", "L", "L", "W", "L"]
-    return ["L", "L", "D", "L", "L"]
+def _fetch_real_league_forms(league_code: str, espn_code: str, standings_rows: list):
+    """استخراج فورمة آخر 5 مباريات حقيقية 100% لكل فريق من نتائج البطولة الرسمية على ESPN"""
+    if not standings_rows:
+        return {}
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    if league_code in ("UCL", "ACL", "CAF", "UNL"):
+        date_windows = [
+            ((now_utc - timedelta(days=90)).strftime("%Y%m%d"), now_utc.strftime("%Y%m%d")),
+            ((now_utc - timedelta(days=210)).strftime("%Y%m%d"), (now_utc - timedelta(days=91)).strftime("%Y%m%d")),
+            ((now_utc - timedelta(days=365)).strftime("%Y%m%d"), (now_utc - timedelta(days=211)).strftime("%Y%m%d")),
+        ]
+    else:
+        date_windows = [
+            ((now_utc - timedelta(days=55)).strftime("%Y%m%d"), now_utc.strftime("%Y%m%d")),
+            ((now_utc - timedelta(days=125)).strftime("%Y%m%d"), (now_utc - timedelta(days=56)).strftime("%Y%m%d")),
+        ]
+
+    def _pull_window(win_tuple):
+        d_start, d_end = win_tuple
+        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/scoreboard?dates={d_start}-{d_end}&limit=500"
+        data = fetch_json_fast(url, timeout=4.5)
+        return data.get("events", []) if isinstance(data, dict) else []
+
+    raw_events = []
+    with ThreadPoolExecutor(max_workers=len(date_windows)) as ex:
+        for evs in ex.map(_pull_window, date_windows):
+            if evs:
+                raw_events.extend(evs)
+
+    results_by_key = {}
+
+    def _record_event_into_map(ev):
+        if not isinstance(ev, dict):
+            return
+        ev_id = str(ev.get("id") or "").strip()
+        ev_date = str(ev.get("date") or "").strip()
+        comps = ev.get("competitions") or []
+        if not ev_id or not comps or not isinstance(comps[0], dict):
+            return
+        comp = comps[0]
+        st_type = (comp.get("status") or {}).get("type") or {}
+        if st_type.get("state") != "post" or st_type.get("completed") is False:
+            return
+        st_name = str(st_type.get("name") or "").upper()
+        if st_name in ("STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_ABANDONED"):
+            return
+
+        competitors = comp.get("competitors") or []
+        if len(competitors) < 2:
+            return
+
+        c0, c1 = competitors[0], competitors[1]
+        sc0_raw = c0.get("score")
+        sc1_raw = c1.get("score")
+        if isinstance(sc0_raw, dict):
+            sc0_raw = sc0_raw.get("value") if sc0_raw.get("value") is not None else sc0_raw.get("displayValue")
+        if isinstance(sc1_raw, dict):
+            sc1_raw = sc1_raw.get("value") if sc1_raw.get("value") is not None else sc1_raw.get("displayValue")
+
+        sc0 = safe_num(sc0_raw, -1)
+        sc1 = safe_num(sc1_raw, -1)
+        if sc0 < 0 or sc1 < 0:
+            return
+
+        res0 = "W" if sc0 > sc1 else ("L" if sc0 < sc1 else "D")
+        res1 = "W" if sc1 > sc0 else ("L" if sc1 < sc0 else "D")
+
+        for c_obj, res_ch in ((c0, res0), (c1, res1)):
+            t_obj = c_obj.get("team") or {}
+            tid = str(t_obj.get("id") or c_obj.get("id") or "").strip()
+            t_full = str(t_obj.get("displayName") or t_obj.get("name") or "").strip().lower()
+            t_short = str(t_obj.get("shortDisplayName") or "").strip().lower()
+            for k in (f"id:{tid}" if tid else "", f"nm:{t_full}" if t_full else "", f"nm:{t_short}" if t_short else ""):
+                if k:
+                    results_by_key.setdefault(k, {})[ev_id] = (ev_date, res_ch)
+
+    for ev in raw_events:
+        _record_event_into_map(ev)
+
+    def _extract_form_for_row(row):
+        played_cnt = int(row.get("played") or 0)
+        if played_cnt <= 0:
+            return []
+        tid = str(row.get("team_id") or "").strip()
+        tn = str(row.get("team_name") or "").strip().lower()
+        sn = str(row.get("short_name") or "").strip().lower()
+        merged_evs = {}
+        for k in (f"id:{tid}" if tid else "", f"nm:{tn}" if tn else "", f"nm:{sn}" if sn else ""):
+            if k and k in results_by_key:
+                merged_evs.update(results_by_key[k])
+        if not merged_evs:
+            return []
+        ordered = sorted(merged_evs.values(), key=lambda x: x[0])
+        take_n = min(5, played_cnt)
+        return [res for _, res in ordered[-take_n:]]
+
+    # استكمال تلقائي لأي فريق لم تكتمل مبارياته الـ 5 من النافذة الزمنية (مثل حالات التوقف الطويل)
+    missing_tids = []
+    for row in standings_rows:
+        played_cnt = int(row.get("played") or 0)
+        tid = str(row.get("team_id") or "").strip()
+        if played_cnt > 0 and tid:
+            if len(_extract_form_for_row(row)) < min(5, played_cnt):
+                missing_tids.append(tid)
+
+    if missing_tids:
+        def _pull_team_sched(tid):
+            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/teams/{tid}/schedule"
+            data = fetch_json_fast(url, timeout=3.5)
+            return data.get("events", []) if isinstance(data, dict) else []
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for evs in ex.map(_pull_team_sched, missing_tids[:24]):
+                for ev in (evs or []):
+                    _record_event_into_map(ev)
+
+    forms_out = {}
+    for row in standings_rows:
+        tid = str(row.get("team_id") or "").strip()
+        tn = str(row.get("team_name") or "").strip().lower()
+        real_form = _extract_form_for_row(row)
+        if tid:
+            forms_out[tid] = real_form
+        if tn:
+            forms_out[tn] = real_form
+
+    return forms_out
 
 def safe_num(v, default=0):
     if v is None:
@@ -398,9 +558,8 @@ def get_official_standings(league_code, force_refresh=False):
 
     cache_key = f"standings_v4_{league_code}"
     cached_data, is_fresh = get_from_cache(cache_key, ttl=600)
-    if cached_data and is_fresh and not force_refresh:
+    if cached_data and is_fresh and not force_refresh and cached_data[0].get("form_verified"):
         return cached_data
-
     espn_code = LEAGUE_CODES[league_code]["espn"]
     cur_yr = datetime.now().year
     candidate_urls = [
@@ -464,7 +623,7 @@ def get_official_standings(league_code, force_refresh=False):
 
                 form_raw = str(stats.get("form", "")).strip()
                 clean_form = [ch for ch in form_raw.upper() if ch in ("W", "D", "L")]
-                form_list = clean_form[-5:] if len(clean_form) >= 3 else generate_form_from_pts(pts / gp_div)
+                form_list = clean_form[-5:] if clean_form else []
 
                 crest = DEFAULT_CLUB_CREST
                 logos = team_data.get("logos", [])
@@ -572,6 +731,20 @@ def get_official_standings(league_code, force_refresh=False):
             standings.append(row)
 
     if standings:
+        try:
+            real_forms_map = _fetch_real_league_forms(league_code, espn_code, standings)
+            for row in standings:
+                tid = str(row.get("team_id") or "").strip()
+                tn = str(row.get("team_name") or "").strip().lower()
+                real_f = real_forms_map.get(tid)
+                if real_f is None:
+                    real_f = real_forms_map.get(tn)
+                if real_f is not None and (len(real_f) > 0 or int(row.get("played") or 0) == 0):
+                    row["form"] = real_f
+                row["form_verified"] = True
+        except Exception as e:
+            print(f"⚠️ [Real Form Fetch Warning - {league_code}]: {e}")
+
         save_to_cache(cache_key, standings)
         return standings
 
@@ -773,95 +946,686 @@ def get_gameweek_fixtures(league_code, force_refresh=False):
 # =========================================================================
 # 5. جلب أفضل 10 هدافين من الـ API الحي
 # =========================================================================
-def get_top_scorers(league_code, force_refresh=False):
-    if league_code not in LEAGUE_CODES:
-        return []
+# =========================================================================
+# 5. جلب جميع هدافي وصناع أهداف البطولة (من 1 هدف / 1 أسيست فأكثر) من الـ API الحي
+# =========================================================================
+def _norm_player_key_name(name_str: str) -> str:
+    if not name_str:
+        return ""
+    raw = str(name_str).strip()
+    ascii_s = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    ascii_s = re.sub(r"[^a-zA-Z0-9\s]", " ", ascii_s).lower()
+    ascii_s = re.sub(r"\s+", " ", ascii_s).strip()
+    return ascii_s if ascii_s else re.sub(r"\s+", " ", raw).strip().lower()
 
-    cache_key = f"scorers_{league_code}"
-    cached_scorers, is_fresh = get_from_cache(cache_key, ttl=600)
-    if cached_scorers and is_fresh and not force_refresh:
-        return cached_scorers
+
+def _extract_athlete_season_stats(ath: dict):
+    """استخراج الأهداف والتمريرات الحاسمة والمشاركات من كائن اللاعب في ESPN Roster"""
+    goals, assists, apps = 0, 0, 0
+    if not isinstance(ath, dict):
+        return goals, assists, apps
+
+    stat_entries = []
+    stats_node = ath.get("statistics")
+    if isinstance(stats_node, dict):
+        splits = stats_node.get("splits")
+        if isinstance(splits, dict):
+            for cat in (splits.get("categories") or []):
+                if isinstance(cat, dict) and isinstance(cat.get("stats"), list):
+                    stat_entries.extend(cat["stats"])
+            if isinstance(splits.get("stats"), list):
+                stat_entries.extend(splits["stats"])
+        elif isinstance(splits, list) and splits:
+            chosen_sp = next(
+                (sp for sp in splits if isinstance(sp, dict) and str(sp.get("name") or "").lower() in ("all splits", "total", "regular season")),
+                splits[0]
+            )
+            if isinstance(chosen_sp, dict):
+                for cat in (chosen_sp.get("categories") or []):
+                    if isinstance(cat, dict) and isinstance(cat.get("stats"), list):
+                        stat_entries.extend(cat["stats"])
+                if isinstance(chosen_sp.get("stats"), list):
+                    stat_entries.extend(chosen_sp["stats"])
+
+        for cat in (stats_node.get("categories") or []):
+            if isinstance(cat, dict) and isinstance(cat.get("stats"), list):
+                stat_entries.extend(cat["stats"])
+        if isinstance(stats_node.get("stats"), list):
+            stat_entries.extend(stats_node["stats"])
+    elif isinstance(stats_node, list):
+        for item in stats_node:
+            if isinstance(item, dict):
+                if isinstance(item.get("stats"), list):
+                    stat_entries.extend(item["stats"])
+                else:
+                    stat_entries.append(item)
+
+    if isinstance(ath.get("stats"), list):
+        stat_entries.extend(ath["stats"])
+
+    for s in stat_entries:
+        if not isinstance(s, dict):
+            continue
+        s_name = str(s.get("name") or "").strip().lower()
+        s_val = safe_num(s.get("value") if s.get("value") is not None else s.get("displayValue"), 0)
+        if s_val <= 0:
+            continue
+        if s_name in ("totalgoals", "goals"):
+            goals = max(goals, s_val)
+        elif s_name in ("goalassists", "assists"):
+            assists = max(assists, s_val)
+        elif s_name in ("appearances", "gamesplayed"):
+            apps = max(apps, s_val)
+
+    return goals, assists, apps
+
+
+def _parse_espn_leaders_category(cat_obj: dict, stat_field: str):
+    """استخراج جميع اللاعبين (من 1 فأكثر) من فئة الهدافين أو صناع الأهداف في ESPN /statistics"""
+    parsed = {}
+    if not isinstance(cat_obj, dict) or not isinstance(cat_obj.get("leaders"), list):
+        return parsed
+
+    for item in cat_obj["leaders"]:
+        if not isinstance(item, dict):
+            continue
+        athlete = item.get("athlete") if isinstance(item.get("athlete"), dict) else {}
+        team = item.get("team") if isinstance(item.get("team"), dict) else (
+            athlete.get("team") if isinstance(athlete.get("team"), dict) else {}
+        )
+
+        pid = str(athlete.get("id") or item.get("id") or "").strip()
+        player_name = (
+            athlete.get("displayName")
+            or athlete.get("fullName")
+            or item.get("displayName")
+            or ""
+        ).strip()
+        if not player_name:
+            continue
+
+        val = item.get("value")
+        if val is None:
+            val = item.get("displayValue", 0)
+        stat_val = safe_num(val, 0)
+        if stat_val < 1:
+            continue
+
+        team_name = (
+            team.get("shortDisplayName")
+            or team.get("displayName")
+            or team.get("name")
+            or ""
+        ).strip()
+
+        crest = DEFAULT_CLUB_CREST
+        logos = team.get("logos", [])
+        if logos and isinstance(logos, list) and len(logos) > 0 and isinstance(logos[0], dict):
+            crest = logos[0].get("href", crest)
+        elif team.get("logo"):
+            crest = team["logo"]
+
+        headshot = ""
+        if isinstance(athlete.get("headshot"), dict):
+            headshot = athlete["headshot"].get("href", "")
+        elif isinstance(athlete.get("headshot"), str):
+            headshot = athlete["headshot"]
+        if not headshot and pid:
+            headshot = f"https://a.espncdn.com/i/headshots/soccer/players/full/{pid}.png"
+
+        dedup_k = f"id:{pid}" if pid else f"nm:{_norm_player_key_name(player_name)}"
+        parsed[dedup_k] = {
+            "player_id": pid,
+            "name": player_name,
+            "team": team_name,
+            "crest": crest,
+            "headshot": headshot,
+            "goals": stat_val if stat_field == "goals" else 0,
+            "assists": stat_val if stat_field == "assists" else 0,
+            "played": 0
+        }
+    return parsed
+
+
+def _find_matching_player(item: dict, by_id: dict, by_name: dict):
+    pid = str(item.get("player_id") or "").strip()
+    if pid and pid in by_id:
+        return by_id[pid]
+    n_key = _norm_player_key_name(item.get("name", ""))
+    if n_key and n_key in by_name:
+        cand = by_name[n_key]
+        cand_pid = str(cand.get("player_id") or "").strip()
+        if not pid or not cand_pid or pid == cand_pid:
+            return cand
+    return None
+
+
+def _is_roster_consistent_with_official(official_map: dict, roster_by_id: dict, roster_by_name: dict, stat_field: str, league_code: str) -> bool:
+    """التأكد من أن إحصائيات Roster تطابق نفس البطولة تماماً ولا تخلطها ببطولة أخرى"""
+    if not roster_by_id and not roster_by_name:
+        return False
+    if not official_map:
+        return league_code not in ("UCL", "ACL", "CAF", "UNL")
+
+    overlap_total = 0
+    overlap_close = 0
+    for off_item in official_map.values():
+        r_item = _find_matching_player(off_item, roster_by_id, roster_by_name)
+        if not r_item:
+            continue
+        overlap_total += 1
+        if abs(int(r_item.get(stat_field, 0)) - int(off_item.get(stat_field, 0))) <= 1:
+            overlap_close += 1
+
+    if overlap_total >= 3:
+        return (overlap_close / overlap_total) >= 0.65
+    if overlap_total >= 1:
+        return (overlap_close / overlap_total) >= 0.50
+    return league_code not in ("UCL", "ACL", "CAF", "UNL")
+
+def _is_valid_wiki_player_thumb(thumb_url: str, description: str) -> bool:
+    if not thumb_url:
+        return False
+    u_low = thumb_url.lower()
+    if any(bad in u_low for bad in (".svg", "flag_of_", "soccerball", "kit_", "logo", "crest", "stadium", "map_of_", "coat_of_arms", "emblem")):
+        return False
+    desc_low = (description or "").strip().lower()
+    if desc_low:
+        if "disambiguation" in desc_low or "topics referred to" in desc_low:
+            return False
+        soccer_terms = (
+            "football", "soccer", "goalkeeper", "midfielder", "defender",
+            "forward", "striker", "winger", "full-back", "centre-back",
+            "center-back", "playmaker", "sportsperson", "athlete"
+        )
+        if not any(w in desc_low for w in soccer_terms):
+            return False
+    return True
+
+
+def _query_wiki_thumbs_chunk(titles_chunk: list) -> dict:
+    """استعلام دفعي لصور اللاعبين من Wikipedia API (35 لاعباً في طلب واحد)"""
+    if not titles_chunk:
+        return {}
+    joined = "|".join(titles_chunk)
+    url = (
+        "https://en.wikipedia.org/w/api.php?action=query&format=json&redirects=1"
+        "&prop=pageimages|description&piprop=thumbnail&pithumbsize=120&pilicense=any&titles="
+        + urllib.parse.quote(joined, safe="|")
+    )
+    data = fetch_wiki_api_json(url, timeout=6.0)
+    if not isinstance(data, dict) or "query" not in data:
+        return {}
+
+    q_node = data["query"]
+    norm_map = {n["from"]: n["to"] for n in (q_node.get("normalized") or []) if isinstance(n, dict) and n.get("from") and n.get("to")}
+    redir_map = {r["from"]: r["to"] for r in (q_node.get("redirects") or []) if isinstance(r, dict) and r.get("from") and r.get("to")}
+
+    valid_by_title = {}
+    for page in (q_node.get("pages") or {}).values():
+        if not isinstance(page, dict) or "missing" in page:
+            continue
+        p_title = page.get("title") or ""
+        thumb = (page.get("thumbnail") or {}).get("source") or ""
+        desc = page.get("description") or ""
+        if p_title and _is_valid_wiki_player_thumb(thumb, desc):
+            valid_by_title[p_title] = thumb
+
+    resolved = {}
+    for orig_t in titles_chunk:
+        cur = norm_map.get(orig_t, orig_t)
+        for _ in range(3):
+            cur = redir_map.get(cur, cur)
+        if cur in valid_by_title:
+            resolved[orig_t] = valid_by_title[cur]
+    return resolved
+
+
+def _search_single_wiki_player_photo(player_name: str, team_name: str) -> str:
+    """بحث موجه بالاسم والنادي للاعبين ذوي الأسماء المتشابهة"""
+    if not player_name:
+        return ""
+    search_q = f'"{player_name}" {team_name} footballer' if team_name else f'"{player_name}" footballer'
+    url = (
+        "https://en.wikipedia.org/w/api.php?action=query&format=json"
+        "&generator=search&gsrlimit=2&prop=pageimages|description&piprop=thumbnail&pithumbsize=120&pilicense=any&gsrsearch="
+        + urllib.parse.quote(search_q)
+    )
+    data = fetch_wiki_api_json(url, timeout=4.5)
+    if not isinstance(data, dict) or "query" not in data:
+        return ""
+    pages = sorted(
+        (data["query"].get("pages") or {}).values(),
+        key=lambda p: p.get("index", 99) if isinstance(p, dict) else 99
+    )
+    norm_parts = _norm_player_key_name(player_name).split()
+    p_norm_last = norm_parts[-1] if norm_parts else ""
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        title_norm = _norm_player_key_name(page.get("title") or "")
+        if p_norm_last and len(p_norm_last) >= 3 and p_norm_last not in title_norm:
+            continue
+        thumb = (page.get("thumbnail") or {}).get("source") or ""
+        desc = page.get("description") or ""
+        if _is_valid_wiki_player_thumb(thumb, desc):
+            return thumb
+    return ""
+
+
+def _enrich_players_with_wiki_photos(scorers_list: list, assists_list: list, league_code: str):
+    """جلب صور حقيقية لجميع اللاعبين من Wikipedia API على دفعات مع كاش لمدة 7 أيام"""
+    all_players = (scorers_list or []) + (assists_list or [])
+    if not all_players:
+        return
+
+    photo_cache_key = f"wiki_player_photos_v1_{league_code}"
+    cached_photos, _ = get_from_cache(photo_cache_key, ttl=86400 * 7)
+    photo_map = dict(cached_photos) if isinstance(cached_photos, dict) else {}
+
+    top_priority_keys = set()
+    for p in (scorers_list or [])[:30] + (assists_list or [])[:25]:
+        nk = _norm_player_key_name(p.get("name", ""))
+        if nk:
+            top_priority_keys.add(nk)
+
+    missing_unique = {}
+    for p in all_players:
+        nk = _norm_player_key_name(p.get("name", ""))
+        if not nk:
+            continue
+        if nk not in photo_map and nk not in missing_unique:
+            missing_unique[nk] = (p.get("name", "").strip(), p.get("team", "").strip())
+
+    updated_cache = False
+    if missing_unique:
+        # 1. استعلام دفعي مباشر بأسماء اللاعبين
+        names_list = [v[0] for v in missing_unique.values()]
+        name_to_nk = {v[0]: k for k, v in missing_unique.items()}
+        chunks1 = [names_list[i:i + 35] for i in range(0, len(names_list), 35)]
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for res_dict in ex.map(_query_wiki_thumbs_chunk, chunks1):
+                for orig_name, img_url in (res_dict or {}).items():
+                    nk = name_to_nk.get(orig_name)
+                    if nk and img_url:
+                        photo_map[nk] = img_url
+                        updated_cache = True
+
+        # 2. استعلام دفعي بلاحقة (footballer) للأسماء المتشابهة (مثل Gavi, Rodri, Vitinha)
+        still_missing = [(nk, info) for nk, info in missing_unique.items() if nk not in photo_map]
+        if still_missing:
+            fb_titles = [f"{info[0]} (footballer)" for _, info in still_missing]
+            fb_to_nk = {f"{info[0]} (footballer)": nk for nk, info in still_missing}
+            chunks2 = [fb_titles[i:i + 35] for i in range(0, len(fb_titles), 35)]
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                for res_dict in ex.map(_query_wiki_thumbs_chunk, chunks2):
+                    for fb_t, img_url in (res_dict or {}).items():
+                        nk = fb_to_nk.get(fb_t)
+                        if nk and img_url:
+                            photo_map[nk] = img_url
+                            updated_cache = True
+
+        # 3. بحث موجه بالاسم والنادي لأبرز اللاعبين المتبقين
+        top_still_missing = [
+            (nk, info) for nk, info in missing_unique.items()
+            if nk not in photo_map and nk in top_priority_keys
+        ][:20]
+        if top_still_missing:
+            def _search_task(pair):
+                nk, (p_nm, t_nm) = pair
+                return nk, _search_single_wiki_player_photo(p_nm, t_nm)
+
+            with ThreadPoolExecutor(max_workers=5) as ex:
+                for nk, img_url in ex.map(_search_task, top_still_missing):
+                    if img_url:
+                        photo_map[nk] = img_url
+                        updated_cache = True
+
+        for nk in missing_unique:
+            if nk not in photo_map:
+                photo_map[nk] = ""
+                updated_cache = True
+
+        if updated_cache:
+            save_to_cache(photo_cache_key, photo_map)
+
+    for p in all_players:
+        nk = _norm_player_key_name(p.get("name", ""))
+        found_url = photo_map.get(nk, "")
+        if found_url:
+            p["headshot"] = found_url
+
+
+def get_league_scorers_and_assisters(league_code, force_refresh=False):
+    """جلب جميع هدافي وصناع أهداف البطولة (من هدف واحد أو أسيست واحد فأكثر)"""
+    if league_code not in LEAGUE_CODES:
+        return {"scorers": [], "assists": []}
+
+    cache_key = f"league_leaders_v4_{league_code}"
+    cached_data, is_fresh = get_from_cache(cache_key, ttl=900)
+    if cached_data and is_fresh and not force_refresh:
+        return cached_data
 
     espn_code = LEAGUE_CODES[league_code]["espn"]
-    candidate_urls = [
-        f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/statistics",
-        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/statistics"
-    ]
+    is_cup_comp = league_code in ("UCL", "ACL", "CAF", "UNL")
 
-    data = None
-    for u in candidate_urls:
-        data = fetch_json_fast(u, timeout=5.0)
-        if data and isinstance(data, dict):
-            break
+    def _fetch_stats_endpoint():
+        urls = [
+            f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/statistics?limit=500",
+            f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/statistics",
+            f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/statistics"
+        ]
+        for u in urls:
+            res = fetch_json_fast(u, timeout=4.5)
+            if isinstance(res, dict) and (res.get("categories") or res.get("stats")):
+                return res
+        return None
 
-    if not data or not isinstance(data, dict):
-        return cached_scorers if cached_scorers else []
+    def _fetch_teams_endpoint():
+        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/teams?limit=100"
+        return fetch_json_fast(url, timeout=4.5)
 
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fut_stats = ex.submit(_fetch_stats_endpoint)
+        fut_teams = ex.submit(_fetch_teams_endpoint)
+        stats_data = fut_stats.result()
+        teams_data = fut_teams.result()
+
+    # 1. استخراج القوائم الرسمية من /statistics (الهدافون + صناع الأهداف)
     categories = []
-    if isinstance(data.get("categories"), list):
-        categories = data["categories"]
-    elif isinstance(data.get("stats"), list):
-        categories = data["stats"]
-    elif isinstance(data.get("stats"), dict) and isinstance(data["stats"].get("categories"), list):
-        categories = data["stats"]["categories"]
+    if isinstance(stats_data, dict):
+        if isinstance(stats_data.get("categories"), list):
+            categories = stats_data["categories"]
+        elif isinstance(stats_data.get("stats"), list):
+            categories = stats_data["stats"]
+        elif isinstance(stats_data.get("stats"), dict) and isinstance(stats_data["stats"].get("categories"), list):
+            categories = stats_data["stats"]["categories"]
 
     goals_cat = None
+    assists_cat = None
     for cat in categories:
         if not isinstance(cat, dict):
             continue
-        c_name = cat.get("name", "").lower()
-        c_disp = cat.get("displayName", "").lower()
-        if any(term in c_name or term in c_disp for term in ["goal", "scoring", "top scorer", "goals"]):
+        c_name = str(cat.get("name") or "").lower()
+        c_disp = str(cat.get("displayName") or "").lower()
+        if not assists_cat and any(term in c_name or term in c_disp for term in ["assistsleaders", "top assist", "goalassists", "assists", "assist"]):
+            assists_cat = cat
+        elif (
+            not goals_cat
+            and "assist" not in c_name
+            and "assist" not in c_disp
+            and "conceded" not in c_name
+            and "conceded" not in c_disp
+            and "against" not in c_name
+            and "against" not in c_disp
+            and "own" not in c_name
+            and any(term in c_name or term in c_disp for term in ["goalsleaders", "top scorer", "scoring", "goals", "goal"])
+        ):
             goals_cat = cat
-            break
 
     if not goals_cat and categories and isinstance(categories[0], dict) and "leaders" in categories[0]:
-        goals_cat = categories[0]
+        c0_name = str(categories[0].get("name") or "").lower()
+        if "assist" not in c0_name:
+            goals_cat = categories[0]
 
-    scorers = []
-    if goals_cat and isinstance(goals_cat.get("leaders"), list):
-        for idx, item in enumerate(goals_cat["leaders"][:10]):
-            if not isinstance(item, dict):
+    official_goals = _parse_espn_leaders_category(goals_cat, "goals")
+    official_assists = _parse_espn_leaders_category(assists_cat, "assists")
+
+    # 2. جلب قوائم جميع أندية البطولة بالتوازي لإكمال كل من سجل 1+ هدف أو صنع 1+ أسيست
+    team_entries = []
+    seen_tids = set()
+    if isinstance(teams_data, dict):
+        try:
+            raw_teams = teams_data.get("sports", [{}])[0].get("leagues", [{}])[0].get("teams", [])
+            for tw in raw_teams:
+                t_obj = tw.get("team") if isinstance(tw, dict) else {}
+                if not isinstance(t_obj, dict):
+                    continue
+                tid = str(t_obj.get("id") or "").strip()
+                if not tid or tid in seen_tids:
+                    continue
+                seen_tids.add(tid)
+                t_short = (t_obj.get("shortDisplayName") or t_obj.get("displayName") or t_obj.get("name") or "").strip()
+                t_crest = DEFAULT_CLUB_CREST
+                t_logos = t_obj.get("logos") or []
+                if t_logos and isinstance(t_logos, list) and isinstance(t_logos[0], dict):
+                    t_crest = t_logos[0].get("href", t_crest)
+                elif t_obj.get("logo"):
+                    t_crest = t_obj["logo"]
+                team_entries.append((tid, t_short, t_crest))
+        except Exception:
+            pass
+
+    if not team_entries:
+        try:
+            st_rows = get_official_standings(league_code) or []
+            for r in st_rows:
+                tid = str(r.get("team_id") or "").strip()
+                if tid and tid not in seen_tids:
+                    seen_tids.add(tid)
+                    team_entries.append((
+                        tid,
+                        r.get("short_name") or r.get("team_name") or "",
+                        r.get("crest") or DEFAULT_CLUB_CREST
+                    ))
+        except Exception:
+            pass
+
+    def _pull_team_roster(t_tuple):
+        tid, t_short, t_crest = t_tuple
+        r_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/teams/{tid}/roster"
+        r_data = fetch_json_fast(r_url, timeout=3.5)
+        if not isinstance(r_data, dict):
+            return []
+
+        team_obj = r_data.get("team") if isinstance(r_data.get("team"), dict) else {}
+        final_t_name = t_short or team_obj.get("shortDisplayName") or team_obj.get("displayName") or ""
+        final_crest = t_crest if (t_crest and t_crest != DEFAULT_CLUB_CREST) else (team_obj.get("logo") or DEFAULT_CLUB_CREST)
+
+        flat_athletes = []
+        for entry in (r_data.get("athletes") or []):
+            if isinstance(entry, dict) and isinstance(entry.get("items"), list):
+                flat_athletes.extend(entry["items"])
+            elif isinstance(entry, dict):
+                flat_athletes.append(entry)
+
+        out = []
+        for ath in flat_athletes:
+            if not isinstance(ath, dict):
                 continue
-            athlete = item.get("athlete") if isinstance(item.get("athlete"), dict) else {}
-            team = item.get("team") if isinstance(item.get("team"), dict) else {}
+            pid = str(ath.get("id") or "").strip()
+            p_name = (ath.get("displayName") or ath.get("fullName") or "").strip()
+            if not p_name:
+                continue
 
-            player_name = athlete.get("displayName") or athlete.get("fullName") or item.get("displayName", "لاعب")
-            team_name = team.get("shortDisplayName") or team.get("displayName") or team.get("name", "")
-
-            crest = DEFAULT_CLUB_CREST
-            logos = team.get("logos", [])
-            if logos and isinstance(logos, list) and len(logos) > 0 and isinstance(logos[0], dict):
-                crest = logos[0].get("href", crest)
-            elif team.get("logo"):
-                crest = team.get("logo")
+            g_cnt, a_cnt, gp_cnt = _extract_athlete_season_stats(ath)
+            if g_cnt < 1 and a_cnt < 1:
+                continue
 
             headshot = ""
-            if isinstance(athlete.get("headshot"), dict):
-                headshot = athlete["headshot"].get("href", "")
-            elif isinstance(athlete.get("headshot"), str):
-                headshot = athlete["headshot"]
+            if isinstance(ath.get("headshot"), dict):
+                headshot = ath["headshot"].get("href", "")
+            elif isinstance(ath.get("headshot"), str):
+                headshot = ath["headshot"]
+            if not headshot and pid:
+                headshot = f"https://a.espncdn.com/i/headshots/soccer/players/full/{pid}.png"
 
-            val = item.get("value")
-            if val is None:
-                val = item.get("displayValue", 0)
-            goals = safe_num(val, 0)
-
-            scorers.append({
-                "rank": idx + 1,
-                "name": player_name,
-                "team": team_name,
-                "crest": crest,
+            out.append({
+                "player_id": pid,
+                "name": p_name,
+                "team": final_t_name,
+                "crest": final_crest,
                 "headshot": headshot,
-                "goals": goals
+                "goals": g_cnt,
+                "assists": a_cnt,
+                "played": gp_cnt
             })
+        return out
 
-    if scorers:
-        save_to_cache(cache_key, scorers)
-        return scorers
+    roster_by_id = {}
+    roster_by_name = {}
+    roster_list = []
 
-    return cached_scorers if cached_scorers else []
+    if team_entries:
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            for team_players in ex.map(_pull_team_roster, team_entries):
+                for rp in (team_players or []):
+                    existing = _find_matching_player(rp, roster_by_id, roster_by_name)
+                    if existing:
+                        if (rp["goals"] + rp["assists"], rp["played"]) > (existing["goals"] + existing["assists"], existing["played"]):
+                            existing.update(rp)
+                    else:
+                        roster_list.append(rp)
+                        if rp["player_id"]:
+                            roster_by_id[rp["player_id"]] = rp
+                        nk = _norm_player_key_name(rp["name"])
+                        if nk and nk not in roster_by_name:
+                            roster_by_name[nk] = rp
 
+    # 3. التحقق من تطابق إحصائيات القوائم مع نفس البطولة
+    goals_roster_valid = _is_roster_consistent_with_official(official_goals, roster_by_id, roster_by_name, "goals", league_code)
+    if official_assists:
+        assists_roster_valid = _is_roster_consistent_with_official(official_assists, roster_by_id, roster_by_name, "assists", league_code)
+    else:
+        assists_roster_valid = goals_roster_valid
+
+    # فهرس متقاطع للربط بين الهدافين وصناع الأهداف الرسميين
+    off_goals_by_id, off_goals_by_name = {}, {}
+    for g_it in official_goals.values():
+        if g_it["player_id"]:
+            off_goals_by_id[g_it["player_id"]] = g_it
+        nk = _norm_player_key_name(g_it["name"])
+        if nk:
+            off_goals_by_name[nk] = g_it
+
+    off_assists_by_id, off_assists_by_name = {}, {}
+    for a_it in official_assists.values():
+        if a_it["player_id"]:
+            off_assists_by_id[a_it["player_id"]] = a_it
+        nk = _norm_player_key_name(a_it["name"])
+        if nk:
+            off_assists_by_name[nk] = a_it
+
+    # 4. دمج قائمة جميع الهدافين (1 هدف فأكثر)
+    scorers_list = []
+    sc_by_id, sc_by_name = {}, {}
+
+    for g_it in official_goals.values():
+        row = dict(g_it)
+        oa_match = _find_matching_player(row, off_assists_by_id, off_assists_by_name)
+        if oa_match:
+            row["assists"] = max(row["assists"], oa_match["assists"])
+        r_match = _find_matching_player(row, roster_by_id, roster_by_name)
+        if r_match:
+            if not row["headshot"] and r_match.get("headshot"):
+                row["headshot"] = r_match["headshot"]
+            if goals_roster_valid:
+                row["played"] = r_match.get("played", 0)
+            if assists_roster_valid and row["assists"] == 0:
+                row["assists"] = r_match.get("assists", 0)
+        scorers_list.append(row)
+        if row["player_id"]:
+            sc_by_id[row["player_id"]] = row
+        nk = _norm_player_key_name(row["name"])
+        if nk:
+            sc_by_name[nk] = row
+
+    if goals_roster_valid:
+        min_off_goals = min((x["goals"] for x in official_goals.values()), default=None) if len(official_goals) >= (10 if is_cup_comp else 20) else None
+        tol_g = 1 if is_cup_comp else 3
+        for rp in roster_list:
+            if rp["goals"] < 1:
+                continue
+            if _find_matching_player(rp, sc_by_id, sc_by_name):
+                continue
+            if min_off_goals is not None and rp["goals"] > (min_off_goals + tol_g):
+                continue
+            row = dict(rp)
+            if not assists_roster_valid:
+                row["assists"] = 0
+            scorers_list.append(row)
+            if row["player_id"]:
+                sc_by_id[row["player_id"]] = row
+            nk = _norm_player_key_name(row["name"])
+            if nk:
+                sc_by_name[nk] = row
+
+    scorers_list.sort(key=lambda x: (-x["goals"], -x.get("assists", 0), x.get("played", 999) if x.get("played", 0) > 0 else 999, x["name"].lower()))
+    for idx, item in enumerate(scorers_list):
+        item["rank"] = idx + 1
+
+    # 5. دمج قائمة جميع صناع الأهداف (1 أسيست فأكثر)
+    assists_list = []
+    as_by_id, as_by_name = {}, {}
+
+    for a_it in official_assists.values():
+        row = dict(a_it)
+        og_match = _find_matching_player(row, off_goals_by_id, off_goals_by_name)
+        if og_match:
+            row["goals"] = max(row["goals"], og_match["goals"])
+        r_match = _find_matching_player(row, roster_by_id, roster_by_name)
+        if r_match:
+            if not row["headshot"] and r_match.get("headshot"):
+                row["headshot"] = r_match["headshot"]
+            if assists_roster_valid:
+                row["played"] = r_match.get("played", 0)
+            if goals_roster_valid and row["goals"] == 0:
+                row["goals"] = r_match.get("goals", 0)
+        assists_list.append(row)
+        if row["player_id"]:
+            as_by_id[row["player_id"]] = row
+        nk = _norm_player_key_name(row["name"])
+        if nk:
+            as_by_name[nk] = row
+
+    if assists_roster_valid:
+        min_off_assists = min((x["assists"] for x in official_assists.values()), default=None) if len(official_assists) >= (10 if is_cup_comp else 20) else None
+        tol_a = 1 if is_cup_comp else 3
+        for rp in roster_list:
+            if rp["assists"] < 1:
+                continue
+            if _find_matching_player(rp, as_by_id, as_by_name):
+                continue
+            if min_off_assists is not None and rp["assists"] > (min_off_assists + tol_a):
+                continue
+            row = dict(rp)
+            if not goals_roster_valid:
+                row["goals"] = 0
+            assists_list.append(row)
+            if row["player_id"]:
+                as_by_id[row["player_id"]] = row
+            nk = _norm_player_key_name(row["name"])
+            if nk:
+                as_by_name[nk] = row
+
+    assists_list.sort(key=lambda x: (-x["assists"], -x.get("goals", 0), x.get("played", 999) if x.get("played", 0) > 0 else 999, x["name"].lower()))
+    for idx, item in enumerate(assists_list):
+        item["rank"] = idx + 1
+
+    try:
+        _enrich_players_with_wiki_photos(scorers_list, assists_list, league_code)
+    except Exception:
+        pass
+
+    payload = {
+        "scorers": scorers_list,
+        "assists": assists_list
+    }
+
+    if scorers_list or assists_list:
+        save_to_cache(cache_key, payload)
+        if scorers_list:
+            save_to_cache(f"scorers_{league_code}", scorers_list)
+        return payload
+
+    return cached_data if cached_data else {"scorers": [], "assists": []}
+
+
+def get_top_scorers(league_code, force_refresh=False):
+    """الحفاظ على التوافق التام مع سكاوت الفانتازي واستوديو المحللين وساحة التحدي"""
+    return get_league_scorers_and_assisters(league_code, force_refresh=force_refresh).get("scorers", [])
 def background_warm_all_leagues():
     """تسخين متوازٍ لأهم البطولات والمباريات والأخبار عند التشغيل + تحديث هادئ دوري"""
     def _warm_cycle(first_run=False):
@@ -889,7 +1653,6 @@ def background_warm_all_leagues():
     while True:
         time.sleep(180)
         _warm_cycle(first_run=False)
-
 # =========================================================================
 # 6. جدول مباريات اليوم + محرك القنوات الناقلة والمعلقين المعتمد
 # =========================================================================
@@ -1899,6 +2662,8 @@ def lookup_match_broadcast_on_demand(
     return result
 _TODAY_RAW_EVENTS = {}
 MAX_TODAY_RAW_EVENTS = 250
+_SUMMARY_MEM_CACHE = {}
+MAX_SUMMARY_MEM_CACHE = 80
 
 
 def _store_today_raw_event(event_id: str, payload: dict):
@@ -1908,6 +2673,56 @@ def _store_today_raw_event(event_id: str, payload: dict):
             excess = len(_TODAY_RAW_EVENTS) - (MAX_TODAY_RAW_EVENTS - 50)
             for old_k in list(_TODAY_RAW_EVENTS.keys())[:excess]:
                 _TODAY_RAW_EVENTS.pop(old_k, None)
+
+
+def _get_today_raw_event(event_id: str):
+    with _CACHE_LOCK:
+        item = _TODAY_RAW_EVENTS.get(str(event_id).strip())
+        return dict(item) if isinstance(item, dict) else None
+
+
+def fetch_espn_match_summary(league_code: str, match_id: str, require_rosters: bool = False):
+    """كاش مشترك لملخص المباراة من ESPN لتجنب إعادة سحب نفس المباراة 5 مرات بين التبويبات"""
+    mid = str(match_id).strip()
+    lg = (league_code or "PL").upper()
+    now_ts = time.time()
+
+    with _CACHE_LOCK:
+        cached = _SUMMARY_MEM_CACHE.get(mid)
+        if cached and (now_ts - cached["time"]) < cached["ttl"]:
+            data_hit = cached["data"]
+            if not require_rosters or (isinstance(data_hit.get("rosters"), list) and len(data_hit["rosters"]) >= 2):
+                return data_hit
+
+    espn_code = LEAGUE_CODES.get(lg, {}).get("espn", "eng.1")
+    urls = [
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={mid}",
+        f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={mid}",
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={mid}"
+    ]
+
+    summary_data = None
+    for u in urls:
+        res = fetch_json_fast(u, timeout=3.8)
+        if res and isinstance(res, dict) and ("boxscore" in res or "header" in res or "rosters" in res or "keyEvents" in res):
+            summary_data = res
+            r_list = res.get("rosters") or []
+            if not require_rosters or (len(r_list) >= 2 and len(r_list[0].get("roster", [])) > 0):
+                break
+
+    if summary_data:
+        state = "pre"
+        comps = (summary_data.get("header") or {}).get("competitions") or []
+        if comps and isinstance(comps[0], dict):
+            state = (comps[0].get("status") or {}).get("type", {}).get("state", "pre")
+        ttl = 25 if state == "in" else (3600 if state == "post" else 180)
+        with _CACHE_LOCK:
+            _SUMMARY_MEM_CACHE[mid] = {"data": summary_data, "time": now_ts, "ttl": ttl}
+            if len(_SUMMARY_MEM_CACHE) > MAX_SUMMARY_MEM_CACHE:
+                oldest_k = min(_SUMMARY_MEM_CACHE.keys(), key=lambda k: _SUMMARY_MEM_CACHE[k]["time"])
+                _SUMMARY_MEM_CACHE.pop(oldest_k, None)
+
+    return summary_data
 
 
 def _hydrate_missing_commentators_bg(matches_to_hydrate: list):
@@ -2242,9 +3057,10 @@ def _extract_stats_and_goals_from_event(event, summary_data=None):
         "away_goals": away_goals
     }
 
-def get_todays_matches(target_date: str = "", force_refresh: bool = False):
+def get_todays_matches(target_date: str = "", force_refresh: bool = False, tz_offset_min: int = 180):
+    safe_tz = max(-720, min(840, int(round((tz_offset_min if tz_offset_min is not None else 180) / 15.0) * 15)))
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-    now_local = now_utc + timedelta(hours=3)
+    now_local = now_utc + timedelta(minutes=safe_tz)
     today_iso_local = now_local.strftime("%Y-%m-%d")
 
     clean_date = (target_date or "").strip()
@@ -2260,12 +3076,11 @@ def get_todays_matches(target_date: str = "", force_refresh: bool = False):
             target_dt_local = now_local
 
     target_day_iso = target_dt_local.strftime("%Y-%m-%d")
-    cache_key = f"todays_matches_v5_{target_day_iso}"
+    cache_key = f"todays_matches_v6_{target_day_iso}_tz{safe_tz}"
     cache_ttl = 300 if is_custom_date else 35
 
     cached_matches, is_fresh = get_from_cache(cache_key, ttl=cache_ttl)
     if cached_matches is not None and is_fresh and not force_refresh:
-        # دمج أي معلق أو قناة تم التحقق منها في الخلفية فوراً دون انتظار انتهاء الكاش
         with _CACHE_LOCK:
             for m_obj in cached_matches:
                 meta = _TODAY_RAW_EVENTS.get(m_obj["id"])
@@ -2278,10 +3093,10 @@ def get_todays_matches(target_date: str = "", force_refresh: bool = False):
                         m_obj["commentator_verified"] = True
         return cached_matches
 
-    # جلب اليوم المختار + اليوم السابق لتغطية جميع مباريات فرق التوقيت (UTC+3) بدقة
-    prev_day_str = (target_dt_local - timedelta(days=1)).strftime("%Y%m%d")
+    # جلب اليوم المختار + اليوم المجاور حسب المنطقة الزمنية للمستخدم
     target_day_str = target_dt_local.strftime("%Y%m%d")
-    dates_to_fetch = [prev_day_str, target_day_str]
+    adj_day_str = (target_dt_local + timedelta(days=1 if safe_tz < 0 else -1)).strftime("%Y%m%d")
+    dates_to_fetch = [adj_day_str, target_day_str] if safe_tz >= 0 else [target_day_str, adj_day_str]
 
     all_today_matches = []
     scraped_broadcast_blocks = _scrape_live_arabic_broadcast_tables(target_dt_local)
@@ -2320,7 +3135,7 @@ def get_todays_matches(target_date: str = "", force_refresh: bool = False):
                     if date_raw and "T" in date_raw:
                         try:
                             utc_kickoff = datetime.strptime(date_raw[:16], "%Y-%m-%dT%H:%M")
-                            local_kickoff = utc_kickoff + timedelta(hours=3)
+                            local_kickoff = utc_kickoff + timedelta(minutes=safe_tz)
                             time_str = local_kickoff.strftime("%H:%M")
                         except Exception:
                             time_str = date_raw[11:16]
@@ -2453,22 +3268,9 @@ def get_todays_matches(target_date: str = "", force_refresh: bool = False):
 # =========================================================================
 def get_real_match_stats(league_code: str, match_id: str):
     match_id = str(match_id).strip()
-    cached_item = _TODAY_RAW_EVENTS.get(match_id)
+    cached_item = _get_today_raw_event(match_id)
     cached_event = cached_item["event"] if cached_item else None
-
-    espn_code = LEAGUE_CODES.get(league_code, {}).get("espn", "ita.1")
-    urls = [
-        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-        f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-        f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={match_id}"
-    ]
-
-    summary_data = None
-    for u in urls:
-        res = fetch_json_fast(u, timeout=3.5)
-        if res and isinstance(res, dict) and ("boxscore" in res or "header" in res or "rosters" in res):
-            summary_data = res
-            break
+    summary_data = fetch_espn_match_summary(league_code, match_id, require_rosters=False)
 
     result = _extract_stats_and_goals_from_event(cached_event, summary_data)
     if summary_data and isinstance(summary_data.get("rosters"), list) and len(summary_data["rosters"]) >= 2:
@@ -2493,7 +3295,6 @@ def get_real_match_stats(league_code: str, match_id: str):
                 existing_channel=cached_item.get("channel", ""),
                 existing_ch_verified=bool(cached_item.get("channel_verified"))
             )
-            # الحفاظ على القناة الموثّقة سابقاً إذا لم يُعثر على بديل أفضل عند الطلب
             if cached_item.get("channel_verified") and not bcast.get("channel_verified"):
                 bcast["channel"] = cached_item.get("channel", bcast["channel"])
                 bcast["channel_verified"] = True
@@ -2506,6 +3307,7 @@ def get_real_match_stats(league_code: str, match_id: str):
                 "channel_verified": bcast["channel_verified"],
                 "commentator_verified": bcast["commentator_verified"],
             })
+            _store_today_raw_event(match_id, cached_item)
             result["broadcast"] = bcast
         except Exception:
             pass
@@ -2518,7 +3320,6 @@ def get_real_match_stats(league_code: str, match_id: str):
         }
 
     return result
-
 # =========================================================================
 # 8. محاكي نهاية الموسم (Monte Carlo)
 # =========================================================================
@@ -2725,22 +3526,10 @@ def get_match_lineups(league_code: str, match_id: str, preloaded_summary=None):
 
     data = preloaded_summary
     if not data or not isinstance(data, dict) or not data.get("rosters"):
-        urls = [
-            f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-            f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-            f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={match_id}"
-        ]
-        for u in urls:
-            res = fetch_json_fast(u, timeout=4.0)
-            if res and isinstance(res, dict):
-                data = res
-                r_list = res.get("rosters", [])
-                if len(r_list) >= 2 and len(r_list[0].get("roster", [])) > 0:
-                    break
+        data = fetch_espn_match_summary(league_code, match_id, require_rosters=True)
 
-    cached_item = _TODAY_RAW_EVENTS.get(match_id)
+    cached_item = _get_today_raw_event(match_id)
     cached_event = cached_item["event"] if cached_item else None
-
     state = "pre"
     comp = None
     if data and "header" in data:
@@ -3643,7 +4432,6 @@ ALL_LEAGUES_META_RECORDS = {
     }
 }
 
-
 def fetch_wiki_api_json(url, timeout=10.0):
     """اتصال مخصص بـ MediaWiki API بترويسة قياسية تضمن عدم حظر الطلب"""
     wiki_headers = {
@@ -3654,19 +4442,19 @@ def fetch_wiki_api_json(url, timeout=10.0):
     for attempt in range(2):
         try:
             req = urllib.request.Request(url, headers=wiki_headers)
-            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
-                raw_data = resp.read()
-                if resp.info().get("Content-Encoding") == "gzip" or (len(raw_data) >= 2 and raw_data[:2] == b"\x1f\x8b"):
-                    try:
-                        raw_data = gzip.decompress(raw_data)
-                    except Exception:
-                        pass
-                return json.loads(raw_data.decode("utf-8", errors="ignore"))
+            with _OUTBOUND_HTTP_SEM:
+                with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
+                    raw_data = resp.read()
+                    if resp.info().get("Content-Encoding") == "gzip" or (len(raw_data) >= 2 and raw_data[:2] == b"\x1f\x8b"):
+                        try:
+                            raw_data = gzip.decompress(raw_data)
+                        except Exception:
+                            pass
+                    return json.loads(raw_data.decode("utf-8", errors="ignore"))
         except Exception as e:
             print(f"⚠️ [Wiki API Attempt {attempt+1}]: {e}")
             time.sleep(0.3)
     return None
-
 
 class _WikiTableParser(HTMLParser):
     """محلل HTML لاستخراج كافة الجداول التاريخية مع معالجة دمج الخلايا"""
@@ -3980,7 +4768,8 @@ def _enrich_recent_seasons_from_espn(league_code: str, seasons_list: list):
         return year, names
 
     current_yr = datetime.now().year
-    recent_years = list(range(current_yr, 2003, -1))
+    min_year = 2018 if league_code == "UNL" else 2004
+    recent_years = list(range(current_yr, min_year - 1, -1))
     with ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(fetch_espn_year, recent_years))
 
@@ -4013,10 +4802,12 @@ def get_league_full_history(league_code: str, force_refresh: bool = False):
     if code not in LEAGUE_CODES:
         code = "PL"
 
+    
     # مفتاح كاش جديد v5 يضمن عدم قراءة الكاش القديم الناقص
     cache_key = f"full_encyclopedia_v5_{code}"
+    min_editions = 2 if code == "UNL" else (15 if code in ("ACL", "CAF") else 35)
     cached_payload, is_fresh = get_from_cache(cache_key, ttl=86400 * 7)
-    if cached_payload and is_fresh and not force_refresh and cached_payload.get("total_editions", 0) > 35:
+    if cached_payload and is_fresh and not force_refresh and cached_payload.get("total_editions", 0) >= min_editions:
         return cached_payload
 
     seasons_list = _fetch_wikipedia_league_archive(code)
@@ -4068,7 +4859,7 @@ def get_league_full_history(league_code: str, force_refresh: bool = False):
         "seasons": seasons_list
     }
 
-    if len(seasons_list) > 35:
+    if len(seasons_list) >= min_editions:
         save_to_cache(cache_key, payload)
 
     return payload
@@ -4107,8 +4898,12 @@ def get_radar_teams_for_league(league_code: str):
         p_stats = match_team_power(power_map, t["team_name"], t["short_name"])
         raw_elo = p_stats["elo"] * (1.0 + (league_tier_bonus - 1.0) * 0.4)
 
-        form_list = t.get("form", ["W", "D", "W", "L", "W"])
-        form_pts = sum(20 if res == "W" else (10 if res == "D" else 3) for res in form_list[-5:])
+        form_list = t.get("form") or []
+        if form_list:
+            last5 = form_list[-5:]
+            form_pts = (sum(20 if res == "W" else (10 if res == "D" else 3) for res in last5) / len(last5)) * 5.0
+        else:
+            form_pts = 50.0
 
         ax_attack = int(np.clip(38 + (gf_pg * 24.0 * league_tier_bonus), 38, 99))
         ax_defense = int(np.clip(96 - (ga_pg * 26.0 / league_tier_bonus), 38, 98))
@@ -4156,25 +4951,11 @@ def get_radar_teams_for_league(league_code: str):
 # =========================================================================
 
 def get_match_momentum(league_code: str, match_id: str):
-    """حساب منحنى الزخم الهجومي دقيقة بدقيقة وخريطة التسديدات من بيانات ESPN الحية"""
+    """حساب منحنى الزخم الهجومي الفعلي من سجل أحداث وتعليقات ESPN الحية + خريطة التسديدات"""
     match_id = str(match_id).strip()
-    espn_code = LEAGUE_CODES.get(league_code, {}).get("espn", "eng.1")
-
-    cached_item = _TODAY_RAW_EVENTS.get(match_id)
+    cached_item = _get_today_raw_event(match_id)
     cached_event = cached_item["event"] if cached_item else None
-
-    urls = [
-        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-        f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-        f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={match_id}"
-    ]
-
-    summary_data = None
-    for u in urls:
-        res = fetch_json_fast(u, timeout=3.5)
-        if res and isinstance(res, dict) and ("header" in res or "boxscore" in res or "keyEvents" in res):
-            summary_data = res
-            break
+    summary_data = fetch_espn_match_summary(league_code, match_id, require_rosters=False)
 
     stats_data = _extract_stats_and_goals_from_event(cached_event, summary_data)
     events_data = get_match_events(league_code, match_id, preloaded_summary=summary_data)
@@ -4184,10 +4965,10 @@ def get_match_momentum(league_code: str, match_id: str):
     a_name = events_data.get("away_team", "الضيف")
     ev_list = events_data.get("events", [])
 
-    # إذا لم تبدأ المباراة بعد، نوقف رسم منحنى الزخم وخريطة التسديدات ونرجع رسالة واضحة
     if state == "pre":
         return {
             "has_momentum": False,
+            "is_real_timeline": False,
             "state": "pre",
             "is_projected": False,
             "message": "⏳ لم تبدأ المباراة بعد — سيتوفر منحنى الزخم الهجومي وخريطة التسديدات فور انطلاق صافرة البداية.",
@@ -4202,32 +4983,115 @@ def get_match_momentum(league_code: str, match_id: str):
     a_st = stats_data.get("away", {})
 
     pos_h = float(h_st.get("possession", 50.0))
-    shots_h = int(h_st.get("shots", 8))
-    shots_a = int(a_st.get("shots", 7))
-    sot_h = int(h_st.get("shots_on_target", 3))
-    sot_a = int(a_st.get("shots_on_target", 3))
-    corn_h = int(h_st.get("corners", 4))
-    corn_a = int(a_st.get("corners", 3))
+    shots_h = int(h_st.get("shots", 0))
+    shots_a = int(a_st.get("shots", 0))
+    sot_h = int(h_st.get("shots_on_target", 0))
+    sot_a = int(a_st.get("shots_on_target", 0))
+    corn_h = int(h_st.get("corners", 0))
+    corn_a = int(a_st.get("corners", 0))
 
-    # تحديد الدقيقة الحالية للمباراة
     max_minute = 90
-    if state == "in" and cached_event:
-        status_node = cached_event.get("status", {})
-        disp_clk = str(status_node.get("displayClock", ""))
+    if state == "in":
+        disp_clk = str(stats_data.get("display_clock") or "")
+        if not disp_clk and cached_event:
+            disp_clk = str((cached_event.get("status") or {}).get("displayClock") or "")
         if disp_clk and any(ch.isdigit() for ch in disp_clk):
             clk = _safe_int(disp_clk.split("+")[0].replace("'", ""), 65)
-        else:
-            raw_c = _safe_int(status_node.get("clock", 3900), 3900)
-            clk = raw_c // 60 if raw_c > 90 else raw_c
-        max_minute = max(10, min(90, clk))
-    # بناء 45 فترة زمنية (كل دقيقتين من الدقيقة 2 حتى 90)
-    seed_val = int(hashlib.md5(f"mom_{match_id}".encode()).hexdigest()[:8], 16)
-    pos_bias = (pos_h - 50.0) * 0.85
-    shot_ratio_bias = ((shots_h - shots_a) / max(1, shots_h + shots_a)) * 32.0
-    base_tilt = pos_bias + shot_ratio_bias
+            max_minute = max(6, min(90, clk))
 
-    # خريطة الأحداث المؤثرة بالدقائق
-    event_impacts = {}
+    # استخراج معرّفات الفريقين لتمييز صاحب كل حدث في التعليق الحي
+    h_tid, a_tid = "", ""
+    if summary_data and isinstance(summary_data.get("header"), dict):
+        comps = summary_data["header"].get("competitions") or []
+        if comps and isinstance(comps[0], dict):
+            for c in (comps[0].get("competitors") or []):
+                tid_c = str((c.get("team") or {}).get("id") or c.get("id") or "")
+                if c.get("homeAway") == "home":
+                    h_tid = tid_c
+                elif c.get("homeAway") == "away":
+                    a_tid = tid_c
+
+    bucket_scores = {m: 0.0 for m in range(2, 92, 2)}
+    real_actions_count = 0
+    real_shot_records = []
+
+    def _add_wave(minute_val: int, weight: float):
+        b = min(90, max(2, ((minute_val + 1) // 2) * 2))
+        bucket_scores[b] += weight
+        if b - 2 >= 2:
+            bucket_scores[b - 2] += weight * 0.35
+        if b + 2 <= 90:
+            bucket_scores[b + 2] += weight * 0.25
+
+    # 1. قراءة سجل التعليقات والمحاولات الفعلي دقيقة بدقيقة من ESPN
+    raw_timeline = []
+    if isinstance(summary_data, dict):
+        for k in ("commentary", "plays"):
+            if isinstance(summary_data.get(k), list):
+                raw_timeline.extend(summary_data[k])
+
+    h_low, a_low = h_name.lower(), a_name.lower()
+    for item in raw_timeline:
+        if not isinstance(item, dict):
+            continue
+        play_obj = item.get("play") if isinstance(item.get("play"), dict) else {}
+        txt = str(item.get("text") or play_obj.get("text") or "").strip()
+        low = txt.lower()
+        if not low:
+            continue
+
+        clk_node = item.get("time") or item.get("clock") or play_obj.get("clock") or {}
+        clk_s = (clk_node.get("displayValue") or str(clk_node.get("value", ""))) if isinstance(clk_node, dict) else str(clk_node)
+        m_min_match = re.search(r"(\d+)", clk_s)
+        if not m_min_match:
+            continue
+        m_min = max(1, min(90, int(m_min_match.group(1))))
+
+        t_node = item.get("team") or play_obj.get("team") or {}
+        tid = str(t_node.get("id") or "") if isinstance(t_node, dict) else ""
+        side = None
+        if tid and tid == h_tid:
+            side = "home"
+        elif tid and tid == a_tid:
+            side = "away"
+        elif h_low and h_low in low and a_low not in low:
+            side = "home"
+        elif a_low and a_low in low and h_low not in low:
+            side = "away"
+        if not side:
+            continue
+
+        mult = 1.0 if side == "home" else -1.0
+
+        if low.startswith("goal!") or "scores" in low:
+            _add_wave(m_min, mult * 85.0)
+            real_actions_count += 1
+        elif any(w in low for w in ("hits the left post", "hits the right post", "hits the bar", "hits the crossbar", "woodwork")):
+            _add_wave(m_min, mult * 68.0)
+            real_actions_count += 1
+            real_shot_records.append((side, "on_target", m_min, txt[:65]))
+        elif "attempt saved" in low or "penalty saved" in low:
+            _add_wave(m_min, mult * 48.0)
+            real_actions_count += 1
+            real_shot_records.append((side, "on_target", m_min, txt[:65]))
+        elif "attempt missed" in low or "attempt blocked" in low:
+            _add_wave(m_min, mult * 28.0)
+            real_actions_count += 1
+            real_shot_records.append((side, "off_target", m_min, txt[:65]))
+        elif "corner," in low or "corner kick" in low:
+            _add_wave(m_min, mult * 24.0)
+            real_actions_count += 1
+        elif "offside" in low or "free kick in the attacking half" in low:
+            _add_wave(m_min, mult * 14.0)
+            real_actions_count += 1
+        elif "red card" in low:
+            _add_wave(m_min, -mult * 55.0)
+            real_actions_count += 1
+        elif "yellow card" in low:
+            _add_wave(m_min, -mult * 14.0)
+            real_actions_count += 1
+
+    # 2. دمج الأحداث الرئيسية (الأهداف، الطرد، الفرص) كعلامات على المنحنى
     markers = []
     for ev in ev_list:
         m_min = max(1, min(90, int(ev.get("sort_minute", 45))))
@@ -4236,9 +5100,7 @@ def get_match_momentum(league_code: str, match_id: str):
         ev_type = ev.get("type", "")
 
         if ev_type == "goal":
-            event_impacts[bucket] = side_mult * 88.0
-            if bucket - 2 >= 2:
-                event_impacts[bucket - 2] = event_impacts.get(bucket - 2, 0.0) + (side_mult * 45.0)
+            _add_wave(m_min, side_mult * 70.0)
             markers.append({
                 "minute": bucket,
                 "real_clock": ev.get("clock", f"{m_min}'"),
@@ -4248,7 +5110,7 @@ def get_match_momentum(league_code: str, match_id: str):
                 "label": ev.get("title", "هدف")
             })
         elif ev_type == "red_card":
-            event_impacts[bucket] = -side_mult * 65.0
+            _add_wave(m_min, -side_mult * 60.0)
             markers.append({
                 "minute": bucket,
                 "real_clock": ev.get("clock", f"{m_min}'"),
@@ -4258,7 +5120,7 @@ def get_match_momentum(league_code: str, match_id: str):
                 "label": ev.get("title", "بطاقة حمراء")
             })
         elif ev_type in ("woodwork", "missed_penalty", "big_chance"):
-            event_impacts[bucket] = side_mult * 72.0
+            _add_wave(m_min, side_mult * 58.0)
             markers.append({
                 "minute": bucket,
                 "real_clock": ev.get("clock", f"{m_min}'"),
@@ -4267,8 +5129,10 @@ def get_match_momentum(league_code: str, match_id: str):
                 "icon": "🥅" if ev_type == "woodwork" else "🔥",
                 "label": ev.get("title", "فرصة خطيرة")
             })
-        elif ev_type == "yellow_card":
-            event_impacts[bucket] = event_impacts.get(bucket, 0.0) - (side_mult * 22.0)
+
+    is_real_timeline = real_actions_count >= 6
+    base_tilt = ((pos_h - 50.0) * 0.55) + (((shots_h - shots_a) / max(1, shots_h + shots_a)) * 18.0)
+    seed_val = int(hashlib.md5(f"mom_{match_id}".encode()).hexdigest()[:8], 16)
 
     points = []
     home_dom_count = 0
@@ -4279,39 +5143,32 @@ def get_match_momentum(league_code: str, match_id: str):
             points.append({"minute": minute, "value": 0, "active": False})
             continue
 
-        # توليد تذبذب تكتيكي متسق مع إحصائيات اللقاء الحقيقية
-        wave1 = np.sin((idx * 0.48) + (seed_val % 7)) * 34.0
-        wave2 = np.cos((idx * 0.85) + (seed_val % 13)) * 22.0
-        wave3 = np.sin((idx * 1.45) + (seed_val % 5)) * 14.0
-
-        val = base_tilt + wave1 + wave2 + wave3
-        if minute in event_impacts:
-            val = (val * 0.35) + event_impacts[minute]
+        if is_real_timeline:
+            raw_v = bucket_scores[minute]
+            val = (raw_v + (base_tilt * 0.25)) if abs(raw_v) > 0.1 else (base_tilt * 0.45)
+        else:
+            wave1 = np.sin((idx * 0.48) + (seed_val % 7)) * 28.0
+            wave2 = np.cos((idx * 0.85) + (seed_val % 13)) * 18.0
+            val = base_tilt + wave1 + wave2 + bucket_scores[minute]
 
         val = float(np.clip(val, -96.0, 96.0))
-        if abs(val) < 6.0:
-            val = 8.0 if val >= 0 else -8.0
+        if abs(val) < 5.0:
+            val = 6.0 if val >= 0 else -6.0
 
         if val > 0:
             home_dom_count += 1
         else:
             away_dom_count += 1
 
-        points.append({
-            "minute": minute,
-            "value": round(val, 1),
-            "active": True
-        })
+        points.append({"minute": minute, "value": round(val, 1), "active": True})
 
     total_active = max(1, home_dom_count + away_dom_count)
     home_dom_pct = round((home_dom_count / total_active) * 100.0, 1)
     away_dom_pct = round(100.0 - home_dom_pct, 1)
 
-    # تحديد أقوى فترة ضغط لكل فريق (15 دقيقة)
     windows = [(1, 15), (16, 30), (31, 45), (46, 60), (61, 75), (76, 90)]
     best_h_win, best_h_score = "1' - 15'", -999.0
     best_a_win, best_a_score = "46' - 60'", 999.0
-
     for w_start, w_end in windows:
         w_pts = [p["value"] for p in points if p["active"] and w_start <= p["minute"] <= w_end]
         if not w_pts:
@@ -4324,17 +5181,21 @@ def get_match_momentum(league_code: str, match_id: str):
             best_a_score = avg_v
             best_a_win = f"{w_start}' - {w_end}'"
 
-    # بناء خريطة التسديدات (2D Pitch Shot Map)
+    # بناء خريطة التسديدات (مع إثراء التسميات بأسماء ودقائق المحاولات الفعلية إن توفرت)
     shots_map = []
     h_goals_list = stats_data.get("home_goals", [])
     a_goals_list = stats_data.get("away_goals", [])
 
-    def generate_team_shots(side, total_sh, sot_cnt, goals_arr, team_label):
+    def _generate_team_shots(side, total_sh, sot_cnt, goals_arr, team_label):
         g_cnt = len(goals_arr)
+        real_side_on = [r for r in real_shot_records if r[0] == side and r[1] == "on_target"]
+        real_side_off = [r for r in real_shot_records if r[0] == side and r[1] == "off_target"]
+
         on_target_non_goal = max(0, sot_cnt - g_cnt)
         off_target_cnt = max(0, total_sh - g_cnt - on_target_non_goal)
 
         shot_types = (["goal"] * g_cnt) + (["on_target"] * on_target_non_goal) + (["off_target"] * min(10, off_target_cnt))
+        on_i, off_i = 0, 0
         for s_idx, s_type in enumerate(shot_types):
             s_seed = (seed_val + (s_idx * 37) + (101 if side == "home" else 202)) % 1000
             if s_type == "goal":
@@ -4346,33 +5207,35 @@ def get_match_momentum(league_code: str, match_id: str):
                 dist_from_goal = 12 + (s_seed % 16)
                 y_pos = 26 + ((s_seed * 7) % 48)
                 xg_val = round(0.11 + ((s_seed % 22) / 100.0), 2)
-                lbl = f"تسديدة على المرمى ({team_label})"
+                if on_i < len(real_side_on):
+                    lbl = f"{real_side_on[on_i][2]}' — {real_side_on[on_i][3]}"
+                    on_i += 1
+                else:
+                    lbl = f"تسديدة على المرمى ({team_label})"
             else:
                 dist_from_goal = 16 + (s_seed % 22)
                 y_pos = 18 + ((s_seed * 11) % 64)
                 xg_val = round(0.03 + ((s_seed % 10) / 100.0), 2)
-                lbl = f"تسديدة خارج/مصدودة ({team_label})"
+                if off_i < len(real_side_off):
+                    lbl = f"{real_side_off[off_i][2]}' — {real_side_off[off_i][3]}"
+                    off_i += 1
+                else:
+                    lbl = f"تسديدة خارج/مصدودة ({team_label})"
 
             x_pos = (96 - dist_from_goal) if side == "home" else (4 + dist_from_goal)
-            shots_map.append({
-                "side": side,
-                "type": s_type,
-                "x": x_pos,
-                "y": y_pos,
-                "xg": xg_val,
-                "label": lbl
-            })
+            shots_map.append({"side": side, "type": s_type, "x": x_pos, "y": y_pos, "xg": xg_val, "label": lbl})
 
-    generate_team_shots("home", shots_h, sot_h, h_goals_list, h_name)
-    generate_team_shots("away", shots_a, sot_a, a_goals_list, a_name)
+    _generate_team_shots("home", shots_h, sot_h, h_goals_list, h_name)
+    _generate_team_shots("away", shots_a, sot_a, a_goals_list, a_name)
 
     threat_h = min(99, int(35 + (sot_h * 6) + (corn_h * 2.5) + (pos_h * 0.35)))
     threat_a = min(99, int(35 + (sot_a * 6) + (corn_a * 2.5) + ((100.0 - pos_h) * 0.35)))
 
     return {
         "has_momentum": True,
+        "is_real_timeline": is_real_timeline,
         "state": state,
-        "is_projected": (state == "pre"),
+        "is_projected": False,
         "home_team": h_name,
         "away_team": a_name,
         "home_dominance": home_dom_pct,
@@ -4385,11 +5248,6 @@ def get_match_momentum(league_code: str, match_id: str):
         "markers": markers,
         "shots_map": shots_map
     }
-
-
-    # =========================================================================
-# 16. محرك بورصة الانتقالات وتجديد العقود العالمي (Global Mercato & Contracts Engine)
-# =========================================================================
 
 # =========================================================================
 # 16. محرك الانتقالات وتجديد العقود الحي (100% External Live APIs - Zero Hardcoded Data)
@@ -4469,7 +5327,9 @@ def _resolve_live_club(club_name_str, fallback_crest="", default_reg="europe"):
     low = raw.lower()
     exact_match = None
     partial_match = None
-    for cache_k, cache_v in list(_RAM_CACHE.items()):
+    with _CACHE_LOCK:
+        ram_snapshot = list(_RAM_CACHE.items())
+    for cache_k, cache_v in ram_snapshot:
         if cache_k.startswith("standings_") and isinstance(cache_v.get("data"), list):
             lg_code = cache_k.split("_")[-1]
             c_reg = "asia" if lg_code == "ACL" else ("africa" if lg_code == "CAF" else default_reg)
@@ -4502,24 +5362,45 @@ def _player_avatar(espn_id=None, fallback_name="Player", bg="0f172a", col="00e67
     return f"https://ui-avatars.com/api/?name={q_name}&background={bg}&color={col}&bold=true&rounded=true"
 
 
-def _fetch_html_gzip(url, timeout=7.0):
+_TM_CIRCUIT_STATE = {"fails": 0, "open_until": 0.0}
+
+
+def _fetch_html_gzip(url, timeout=6.0):
+    now_ts = time.time()
+    is_tm = "transfermarkt." in url
+    if is_tm:
+        with _CACHE_LOCK:
+            if now_ts < _TM_CIRCUIT_STATE["open_until"]:
+                return ""
+
     for domain_swap in (url, url.replace("www.transfermarkt.com", "www.transfermarkt.co.uk")):
         try:
             req = urllib.request.Request(domain_swap, headers=TM_HEADERS)
-            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
-                raw = resp.read()
-                if resp.info().get("Content-Encoding") == "gzip" or raw[:2] == b"\x1f\x8b":
-                    try:
-                        raw = gzip.decompress(raw)
-                    except Exception:
-                        pass
-                text = raw.decode("utf-8", errors="ignore")
-                if len(text) > 1000:
-                    return text
+            with _OUTBOUND_HTTP_SEM:
+                with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
+                    raw = resp.read()
+                    if resp.info().get("Content-Encoding") == "gzip" or raw[:2] == b"\x1f\x8b":
+                        try:
+                            raw = gzip.decompress(raw)
+                        except Exception:
+                            pass
+                    text = raw.decode("utf-8", errors="ignore")
+                    if len(text) > 1000:
+                        if is_tm:
+                            with _CACHE_LOCK:
+                                _TM_CIRCUIT_STATE["fails"] = 0
+                        return text
         except Exception as e:
             print(f"⚠️ [TM HTTP Info] {domain_swap}: {e}")
-    return ""
 
+    if is_tm:
+        with _CACHE_LOCK:
+            _TM_CIRCUIT_STATE["fails"] += 1
+            if _TM_CIRCUIT_STATE["fails"] >= 3:
+                _TM_CIRCUIT_STATE["open_until"] = time.time() + 300.0
+                _TM_CIRCUIT_STATE["fails"] = 0
+                print("⚡ [Circuit Breaker] تم تعليق طلبات Transfermarkt مؤقتاً لـ 5 دقائق والاعتماد على المصادر البديلة والكاش.")
+    return ""
 
 def _parse_date_ts(date_str):
     if not date_str:
@@ -5484,8 +6365,9 @@ def get_mercato_and_contracts_data(force_refresh: bool = False):
 
     # حذف الكاش القديم المعطوب v12 لمرة واحدة
     # حذف الكاش القديم المعطوب v12 لمرة واحدة
-    if "global_mercato_pure_api_v12" in _RAM_CACHE:
-        _RAM_CACHE.pop("global_mercato_pure_api_v12", None)
+    with _CACHE_LOCK:
+        had_old_mercato = _RAM_CACHE.pop("global_mercato_pure_api_v12", None) is not None
+    if had_old_mercato:
         try:
             with _DB_LOCK:
                 conn = get_connection()
@@ -6380,9 +7262,11 @@ def _build_pure_live_api_question_pool(target_league="ALL"):
                 })
 
         # ج) قائمة الهدافين الحية (awards_scorers + who_am_i للاعبين!)
+       # ج) قائمة الهدافين الحية (awards_scorers + who_am_i للاعبين!)
         if len(scorers) >= 4:
-            sc_names = [s.get("name") for s in scorers if s.get("name")]
-            for idx_s, s in enumerate(scorers):
+            top_scorers_quiz = scorers[:12]
+            sc_names = [s.get("name") for s in top_scorers_quiz if s.get("name")]
+            for idx_s, s in enumerate(top_scorers_quiz):
                 p_name = s.get("name")
                 p_team = _clean_entity_name(s.get("team", ""))
                 p_goals = s.get("goals", 0)
@@ -6648,24 +7532,10 @@ def _collect_real_match_dossier(league_code: str, match_id: str):
     """جمع كافة البيانات والأرقام الحقيقية للمباراة من ESPN API وجداول الترتيب في حزمة موثقة واحدة"""
     code = (league_code or "PL").upper()
     match_id = str(match_id).strip()
-    espn_code = LEAGUE_CODES.get(code, {}).get("espn", "eng.1")
 
-    # 1. سحب ملخص المباراة المباشر من ESPN
-    urls = [
-        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-        f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/summary?event={match_id}",
-        f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={match_id}"
-    ]
-    summary_data = None
-    for u in urls:
-        res = fetch_json_fast(u, timeout=4.0)
-        if res and isinstance(res, dict) and ("header" in res or "boxscore" in res or "rosters" in res):
-            summary_data = res
-            break
-
-    cached_item = _TODAY_RAW_EVENTS.get(match_id)
+    summary_data = fetch_espn_match_summary(code, match_id, require_rosters=False)
+    cached_item = _get_today_raw_event(match_id)
     cached_event = cached_item["event"] if cached_item else None
-
     state = "pre"
     display_clock = ""
     h_name, a_name = "المضيف", "الضيف"
@@ -7018,7 +7888,7 @@ def _build_data_driven_studio_fallback(dossier: dict, target_phase: str):
 def get_ai_pundit_studio_analysis(league_code: str, match_id: str, requested_phase: str = "auto"):
     """توليد استوديو تحليلي احترافي من 4 محللين بالاعتماد الحصري على بيانات المباراة الحقيقية + Gemini AI"""
     match_id_clean = str(match_id).strip()
-    cached_ev_wrap = _TODAY_RAW_EVENTS.get(match_id_clean)
+    cached_ev_wrap = _get_today_raw_event(match_id_clean)
 
     # فحص سريع للكاش قبل سحب بيانات ESPN من جديد
     if cached_ev_wrap and isinstance(cached_ev_wrap.get("event"), dict):
@@ -7232,10 +8102,10 @@ _CARDS_LEGACY_PURGED = False
 def _purge_legacy_cards_cache_once():
     """مسح الكاش القديم المعطوب للبطاقات وتصنيف الفيفا تلقائياً عند التشغيل"""
     global _CARDS_LEGACY_PURGED
-    if _CARDS_LEGACY_PURGED:
-        return
-    _CARDS_LEGACY_PURGED = True
-    try:
+    with _CACHE_LOCK:
+        if _CARDS_LEGACY_PURGED:
+            return
+        _CARDS_LEGACY_PURGED = True
         stale_prefixes = (
             "espn_wiki_world_nations_v10",
             "wiki_fifa_ranking_map_v10",
@@ -7249,6 +8119,7 @@ def _purge_legacy_cards_cache_once():
         ]
         for k in stale_keys:
             _RAM_CACHE.pop(k, None)
+    try:
         with _DB_LOCK:
             conn = get_connection()
             conn.execute(
@@ -7299,7 +8170,7 @@ def _is_valid_national_team(name_str: str) -> bool:
 
 
 def _translate_batch_to_arabic_live(en_names_list):
-    """ترجمة أسماء المنتخبات والمصطلحات إلى العربية حياً عبر Wikipedia Langlinks API + Google Translate API"""
+    """ترجمة أسماء المنتخبات وأخبار الميركاتو إلى العربية بترقيم مرجعي يمنع فشل الدفعة عند اختلاف الأسطر"""
     if not en_names_list:
         return {}
 
@@ -7309,13 +8180,46 @@ def _translate_batch_to_arabic_live(en_names_list):
         if s and s not in clean_list:
             clean_list.append(s)
 
-    cache_key = "live_ar_trans_map_v20_" + hashlib.md5("|".join(sorted(clean_list)).encode()).hexdigest()[:10]
+    cache_key = "live_ar_trans_map_v21_" + hashlib.md5("|".join(sorted(clean_list)).encode()).hexdigest()[:10]
     cached, is_fresh = get_from_cache(cache_key, ttl=86400 * 14)
     if cached and is_fresh:
         return cached
 
     result_map = {}
+    for i in range(0, len(clean_list), 18):
+        chunk = clean_list[i:i + 18]
+        numbered_q = "\n".join(f"[[{idx}]] {txt}" for idx, txt in enumerate(chunk))
+        gt_url = (
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ar&dt=t&q="
+            + urllib.parse.quote(numbered_q)
+        )
+        try:
+            req = urllib.request.Request(gt_url, headers=HEADERS)
+            with _OUTBOUND_HTTP_SEM:
+                with urllib.request.urlopen(req, timeout=4.5, context=SSL_CONTEXT) as resp:
+                    gt_json = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    if isinstance(gt_json, list) and isinstance(gt_json[0], list):
+                        translated_full = "".join(seg[0] for seg in gt_json[0] if seg and seg[0])
+                        matches = re.findall(r'\[\[(\d+)\]\]\s*(.*?)(?=\s*\[\[\d+\]\]|\Z)', translated_full, re.DOTALL)
+                        for idx_str, ar_raw in matches:
+                            idx_num = int(idx_str)
+                            if 0 <= idx_num < len(chunk):
+                                en_item = chunk[idx_num]
+                                ar_clean = re.sub(r'\s+', ' ', ar_raw).replace("جمهورية ", "").strip()
+                                if en_item.lower() in ("turkey", "türkiye"):
+                                    ar_clean = "تركيا"
+                                elif en_item.lower() == "georgia":
+                                    ar_clean = "جورجيا"
+                                elif en_item.lower() == "jordan":
+                                    ar_clean = "الأردن"
+                                if ar_clean:
+                                    result_map[en_item.lower()] = ar_clean
+        except Exception:
+            pass
 
+    if result_map:
+        save_to_cache(cache_key, result_map)
+    return result_map
     # 1. Google Translate Live API (سريع جداً ويترجم دفعة كاملة في طلب واحد)
     for i in range(0, len(clean_list), 45):
         chunk = clean_list[i:i + 45]
@@ -8175,8 +9079,7 @@ def get_live_club_squad_fifa_cards(league_code: str = "PL", team_id: str = "", t
             headshot = ath["headshot"].get("href", "")
         elif isinstance(ath.get("headshot"), str):
             headshot = ath["headshot"]
-        if not headshot and pid:
-            headshot = f"https://a.espncdn.com/i/headshots/soccer/players/full/{pid}.png"
+        
 
         apps, goals, assists, saves = 0, 0, 0, 0
         stats_splits = ath.get("statistics", {})
@@ -9306,8 +10209,10 @@ def get_club_recent_results(league_code: str, team_id: str):
         if not comps or not isinstance(comps[0], dict):
             continue
         comp = comps[0]
-        state = comp.get("status", {}).get("type", {}).get("state", "")
-        if state != "post":
+        st_type = comp.get("status", {}).get("type", {}) or {}
+        if st_type.get("state") != "post" or st_type.get("completed") is False:
+            continue
+        if str(st_type.get("name") or "").upper() in ("STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_ABANDONED"):
             continue
 
         competitors = comp.get("competitors") or []
@@ -9346,3 +10251,474 @@ def get_club_recent_results(league_code: str, team_id: str):
     if recent_5:
         save_to_cache(cache_key, recent_5)
     return recent_5
+
+
+def get_real_fixture_h2h(league_code: str, fixture_id: str, home_id: str = "", home_short: str = "المضيف", away_short: str = "الضيف"):
+    """سحب سجل المواجهات المباشرة الرسمي الحقيقي (Head-to-Head) من بيانات ESPN للمباراة"""
+    code = (league_code or "PL").upper()
+    fid = str(fixture_id or "").strip()
+    hid = str(home_id or "").strip()
+    if not fid:
+        return {"is_real": False}
+
+    cache_key = f"real_h2h_v1_{code}_{fid}"
+    cached, is_fresh = get_from_cache(cache_key, ttl=86400)
+    if cached and is_fresh:
+        return cached
+
+    summary = fetch_espn_match_summary(code, fid, require_rosters=False)
+    if not isinstance(summary, dict):
+        return {"is_real": False}
+
+    if not hid:
+        comps = (summary.get("header") or {}).get("competitions") or []
+        if comps and isinstance(comps[0], dict):
+            for c in (comps[0].get("competitors") or []):
+                if c.get("homeAway") == "home":
+                    hid = str((c.get("team") or {}).get("id") or c.get("id") or "")
+
+    h2h_groups = summary.get("headToHeadGames") or []
+    raw_events = []
+    seen_ev_keys = set()
+
+    for grp in h2h_groups:
+        if not isinstance(grp, dict):
+            continue
+        grp_tid = str((grp.get("team") or {}).get("id") or "")
+        for ev in (grp.get("events") or []):
+            if not isinstance(ev, dict):
+                continue
+            ev_key = str(ev.get("id") or ev.get("gameDate") or "")
+            if not ev_key or ev_key in seen_ev_keys:
+                continue
+
+            h_tid_ev = str(ev.get("homeTeamId") or "")
+            a_tid_ev = str(ev.get("awayTeamId") or "")
+            h_sc_raw = ev.get("homeTeamScore")
+            a_sc_raw = ev.get("awayTeamScore")
+
+            if h_sc_raw is None or a_sc_raw is None:
+                sc_str = str(ev.get("score") or "")
+                m_sc = re.search(r"(\d+)\s*[-–]\s*(\d+)", sc_str)
+                if not m_sc:
+                    continue
+                s1, s2 = int(m_sc.group(1)), int(m_sc.group(2))
+                if str(ev.get("atVs") or "") == "@":
+                    a_sc, h_sc = s1, s2
+                else:
+                    h_sc, a_sc = s1, s2
+            else:
+                h_sc = _safe_int(h_sc_raw, -1)
+                a_sc = _safe_int(a_sc_raw, -1)
+                if h_sc < 0 or a_sc < 0:
+                    continue
+
+            seen_ev_keys.add(ev_key)
+            # تقييم النتيجة من منظور الفريق المضيف الحالي (hid)
+            if hid and h_tid_ev == hid:
+                my_g, opp_g = h_sc, a_sc
+            elif hid and a_tid_ev == hid:
+                my_g, opp_g = a_sc, h_sc
+            elif grp_tid and hid and grp_tid == hid:
+                res_char = str(ev.get("gameResult") or "").upper()
+                if res_char == "W":
+                    my_g, opp_g = max(h_sc, a_sc), min(h_sc, a_sc)
+                elif res_char == "L":
+                    my_g, opp_g = min(h_sc, a_sc), max(h_sc, a_sc)
+                else:
+                    my_g, opp_g = h_sc, a_sc
+            else:
+                my_g, opp_g = h_sc, a_sc
+
+            res_code = "W" if my_g > opp_g else ("L" if my_g < opp_g else "D")
+            raw_date = str(ev.get("gameDate") or "")[:10]
+            raw_events.append({
+                "sort_date": raw_date,
+                "date": raw_date or "-",
+                "score": f"{my_g} - {opp_g}",
+                "res": res_code,
+                "goals_sum": my_g + opp_g
+            })
+
+    if not raw_events:
+        return {"is_real": False}
+
+    raw_events.sort(key=lambda x: x["sort_date"], reverse=True)
+    recent = raw_events[:6]
+    h_wins = sum(1 for r in recent if r["res"] == "W")
+    draws = sum(1 for r in recent if r["res"] == "D")
+    a_wins = sum(1 for r in recent if r["res"] == "L")
+    avg_goals = round(sum(r["goals_sum"] for r in recent) / max(1, len(recent)), 1)
+
+    if h_wins > a_wins:
+        streak_txt = f"السجل المباشر الرسمي: تفوق {home_short} في {h_wins} من آخر {len(recent)} مواجهات مباشرة."
+    elif a_wins > h_wins:
+        streak_txt = f"السجل المباشر الرسمي: تفوق {away_short} في {a_wins} من آخر {len(recent)} مواجهات مباشرة."
+    else:
+        streak_txt = f"السجل المباشر الرسمي: تكافؤ تام ({h_wins} فوز لكل فريق و {draws} تعادل) في آخر {len(recent)} مواجهات."
+
+    payload = {
+        "is_real": True,
+        "home_wins": h_wins,
+        "draws": draws,
+        "away_wins": a_wins,
+        "total": len(recent),
+        "avg_goals": avg_goals,
+        "streak": streak_txt,
+        "streak_text": streak_txt,
+        "recent_matches": recent[:5]
+    }
+    save_to_cache(cache_key, payload)
+    return payload
+
+   # =========================================================================
+# 20. محرك رادار مقارنة اللاعبين (Player vs Player Radar) + الغيابات والإصابات
+# =========================================================================
+
+def get_radar_players_for_league(league_code: str):
+    """جلب قائمة نجوم البطولة (الهدافون وصناع الأهداف) مع محاور الرادار الستة (0-99)"""
+    code = (league_code or "PL").upper()
+    if code not in LEAGUE_CODES:
+        code = "PL"
+
+    leaders = get_league_scorers_and_assisters(code) or {}
+    scorers = leaders.get("scorers") or []
+    assists = leaders.get("assists") or []
+    lg_info = LEAGUE_CODES.get(code, {"name": "League", "flag": "⚽"})
+
+    tier_mult = {
+        "PL": 1.07, "PD": 1.05, "UCL": 1.08, "BL1": 1.04, "SA": 1.04, "UNL": 1.05,
+        "FL1": 1.00, "ACL": 0.97, "PPL": 0.96, "DED": 0.96, "CAF": 0.95, "TSL": 0.95
+    }.get(code, 1.0)
+
+    merged = {}
+    for src_list in (scorers, assists):
+        for p in src_list:
+            if not isinstance(p, dict) or not p.get("name"):
+                continue
+            pid = str(p.get("player_id") or "").strip()
+            k = f"id:{pid}" if pid else f"nm:{_norm_player_key_name(p.get('name', ''))}"
+            if k not in merged:
+                merged[k] = {
+                    "player_id": pid,
+                    "name": p.get("name", ""),
+                    "team": p.get("team", ""),
+                    "crest": p.get("crest") or DEFAULT_CLUB_CREST,
+                    "headshot": p.get("headshot") or "",
+                    "goals": int(p.get("goals") or 0),
+                    "assists": int(p.get("assists") or 0),
+                    "played": int(p.get("played") or 0),
+                }
+            else:
+                merged[k]["goals"] = max(merged[k]["goals"], int(p.get("goals") or 0))
+                merged[k]["assists"] = max(merged[k]["assists"], int(p.get("assists") or 0))
+                merged[k]["played"] = max(merged[k]["played"], int(p.get("played") or 0))
+                if not merged[k]["headshot"] and p.get("headshot"):
+                    merged[k]["headshot"] = p["headshot"]
+
+    all_p = list(merged.values())
+    if not all_p:
+        return []
+
+    max_g = max(1, max(x["goals"] for x in all_p))
+    max_a = max(1, max(x["assists"] for x in all_p))
+    max_ga = max(1, max(x["goals"] + x["assists"] for x in all_p))
+    max_gp = max(1, max(x["played"] for x in all_p))
+
+    out = []
+    for p in all_p:
+        g = p["goals"]
+        a = p["assists"]
+        ga = g + a
+        gp = p["played"]
+        eff_gp = gp if gp > 0 else max(6, min(20, ga * 2))
+        ga_pg = ga / max(1, eff_gp)
+
+        ax_scoring = int(np.clip(36 + ((g / max_g) * 56.0 * tier_mult) + min(8, g * 0.4), 35, 99))
+        ax_playmaking = int(np.clip(36 + ((a / max_a) * 56.0 * tier_mult) + min(8, a * 0.6), 35, 99))
+        ax_impact = int(np.clip(38 + ((ga / max_ga) * 56.0 * tier_mult), 38, 99))
+        ax_efficiency = int(np.clip(40 + (ga_pg * 48.0 * tier_mult), 38, 99))
+        ax_consistency = int(np.clip(45 + ((gp / max_gp) * 48.0) if gp > 0 else (54 + min(36, ga * 2.1)), 42, 98))
+        ax_clutch = int(np.clip(round((ax_scoring * 0.35 + ax_playmaking * 0.25 + ax_impact * 0.25 + ax_efficiency * 0.15) * (0.98 + (tier_mult - 1.0) * 0.4)), 40, 99))
+        overall = int(round((ax_scoring + ax_playmaking + ax_impact + ax_efficiency + ax_consistency + ax_clutch) / 6.0))
+
+        out.append({
+            "key": p["player_id"] or p["name"],
+            "player_id": p["player_id"],
+            "name": p["name"],
+            "team": _clean_entity_name(p["team"]) or p["team"],
+            "crest": p["crest"],
+            "headshot": p["headshot"] or _player_avatar(p["player_id"] or None, p["name"]),
+            "league_code": code,
+            "league_name": lg_info["name"],
+            "league_flag": lg_info["flag"],
+            "goals": g,
+            "assists": a,
+            "ga": ga,
+            "played": gp,
+            "ga_per_game": round(ga / gp, 2) if gp > 0 else None,
+            "overall": overall,
+            "radar": {
+                "scoring": ax_scoring,
+                "playmaking": ax_playmaking,
+                "impact": ax_impact,
+                "efficiency": ax_efficiency,
+                "consistency": ax_consistency,
+                "clutch": ax_clutch
+            }
+        })
+
+    out.sort(key=lambda x: (-x["ga"], -x["goals"], -x["overall"], x["name"].lower()))
+    for i, item in enumerate(out, 1):
+        item["rank"] = i
+    return out[:80]
+
+
+def compare_radar_players(league_a: str, player_a_key: str, league_b: str, player_b_key: str):
+    """مقارنة رادارية شاملة بين أي لاعبين من نفس الدوري أو دوريين مختلفين"""
+    lg_a = (league_a or "PL").upper()
+    lg_b = (league_b or "PD").upper()
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fa = ex.submit(get_radar_players_for_league, lg_a)
+        fb = ex.submit(get_radar_players_for_league, lg_b)
+        list_a = fa.result() or []
+        list_b = fb.result() or []
+
+    if not list_a or not list_b:
+        return None
+
+    def _pick(plist, key_q, fallback_idx=0):
+        q = str(key_q or "").strip().lower()
+        if q:
+            for item in plist:
+                if str(item.get("key") or "").lower() == q or str(item.get("player_id") or "").lower() == q or item["name"].lower() == q:
+                    return dict(item)
+            for item in plist:
+                if q in item["name"].lower():
+                    return dict(item)
+        return dict(plist[min(fallback_idx, len(plist) - 1)])
+
+    pa = _pick(list_a, player_a_key, 0)
+    pb = _pick(list_b, player_b_key, 1 if (lg_a == lg_b and len(list_b) > 1) else 0)
+
+    # إثراء سريع بالعمر والمركز من ESPN Athlete Bio (مكشّف 3 أيام)
+    def _attach_bio(p_obj):
+        bio = _fetch_espn_athlete_bio_cached(p_obj.get("player_id")) if p_obj.get("player_id") else {}
+        p_obj["age"] = bio.get("age") if (bio.get("age") and int(bio["age"]) >= 15) else "-"
+        p_obj["position"] = _translate_pos(bio.get("position")) if bio.get("position") else "لاعب محترف"
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        ex.submit(_attach_bio, pa).result()
+        ex.submit(_attach_bio, pb).result()
+
+    ra, rb = pa["radar"], pb["radar"]
+    axis_labels = {
+        "scoring": "الحس التهديفي",
+        "playmaking": "صناعة اللعب",
+        "impact": "إجمالي المساهمات",
+        "efficiency": "الفاعلية لكل مباراة",
+        "consistency": "الاستمرارية والجاهزية",
+        "clutch": "التأثير الحاسم"
+    }
+    adv_a = [lbl for k, lbl in axis_labels.items() if ra[k] - rb[k] >= 4]
+    adv_b = [lbl for k, lbl in axis_labels.items() if rb[k] - ra[k] >= 4]
+
+    parts = []
+    if adv_a:
+        parts.append(f"يتفوق **{pa['name']}** في ({'، '.join(adv_a[:3])})")
+    if adv_b:
+        parts.append(f"يتفوق **{pb['name']}** في ({'، '.join(adv_b[:3])})")
+    if not parts:
+        parts.append(f"تقارب رقمي مذهل بين **{pa['name']}** و **{pb['name']}** في أغلب المحاور")
+
+    leader = pa if pa["overall"] >= pb["overall"] else pb
+    verdict = "، بينما ".join(parts) + f". إجمالاً يتصدر **{leader['name']}** بتقييم راداري (**{leader['overall']}/99**) ومساهمة بلغت (**{leader['ga']}** هدف وصناعة)."
+
+    return {
+        "player_a": pa,
+        "player_b": pb,
+        "verdict": verdict
+    }
+
+
+_INJURY_TYPE_AR = {
+    "hamstring": "إصابة في العضلة الخلفية",
+    "knee": "إصابة في الركبة",
+    "acl": "قطع في الرباط الصليبي",
+    "cruciate": "إصابة الرباط الصليبي",
+    "ankle": "إصابة في الكاحل",
+    "calf": "إصابة في السمانة",
+    "groin": "إصابة في الفخذ",
+    "thigh": "إصابة عضلية في الفخذ",
+    "muscle": "إصابة عضلية",
+    "foot": "إصابة في القدم",
+    "back": "إصابة في الظهر",
+    "shoulder": "إصابة في الكتف",
+    "head": "إصابة في الرأس",
+    "concussion": "ارتجاج دماغي",
+    "illness": "وعكة صحية",
+    "hip": "إصابة في الورك",
+    "achilles": "إصابة في وتر أخيل",
+    "red card": "إيقاف (بطاقة حمراء)",
+    "suspended": "إيقاف تأديبي",
+    "suspension": "إيقاف تأديبي",
+    "yellow": "إيقاف لتراكم البطاقات",
+    "international": "التزام دولي",
+}
+
+
+def _translate_injury_reason_ar(raw_reason: str) -> str:
+    low = str(raw_reason or "").strip().lower()
+    if not low:
+        return "إصابة / غياب فني"
+    for k_en, v_ar in _INJURY_TYPE_AR.items():
+        if k_en in low:
+            return v_ar
+    return str(raw_reason).strip()[:45]
+
+
+def _classify_absence_status(raw_status: str, raw_reason: str):
+    st_low = f"{raw_status} {raw_reason}".lower()
+    if any(w in st_low for w in ("suspend", "red card", "banned", "yellow card")):
+        return "suspended", "إيقاف 🟥", 0.055
+    if any(w in st_low for w in ("doubt", "question", "day-to-day", "probable", "50/50")):
+        return "doubtful", "شكوك ⚠️", 0.025
+    return "out", "غياب مؤكد ❌", 0.055
+
+
+def get_match_absences(
+    league_code: str,
+    match_id: str,
+    home_id: str = "",
+    away_id: str = "",
+    home_name: str = "المضيف",
+    away_name: str = "الضيف"
+):
+    """جلب قائمة الإصابات والغيابات الرسمية قبل اللقاء وحساب معامل تأثيرها على القوة الهجومية"""
+    code = (league_code or "PL").upper()
+    mid = str(match_id or "").strip()
+    cache_key = f"match_absences_v1_{code}_{mid}"
+    cached, is_fresh = get_from_cache(cache_key, ttl=14400)
+    if cached and is_fresh:
+        return cached
+
+    espn_code = LEAGUE_CODES.get(code, {}).get("espn", "eng.1")
+    summary = fetch_espn_match_summary(code, mid, require_rosters=False)
+
+    h_tid, a_tid = str(home_id or "").strip(), str(away_id or "").strip()
+    h_label, a_label = home_name or "المضيف", away_name or "الضيف"
+
+    if isinstance(summary, dict) and isinstance(summary.get("header"), dict):
+        comps = summary["header"].get("competitions") or []
+        if comps and isinstance(comps[0], dict):
+            for c in (comps[0].get("competitors") or []):
+                t_obj = c.get("team") or {}
+                if c.get("homeAway") == "home":
+                    if not h_tid:
+                        h_tid = str(t_obj.get("id") or c.get("id") or "")
+                    if h_label == "المضيف":
+                        h_label = t_obj.get("shortDisplayName") or t_obj.get("displayName") or h_label
+                elif c.get("homeAway") == "away":
+                    if not a_tid:
+                        a_tid = str(t_obj.get("id") or c.get("id") or "")
+                    if a_label == "الضيف":
+                        a_label = t_obj.get("shortDisplayName") or t_obj.get("displayName") or a_label
+
+    home_abs, away_abs = [], []
+    seen_h, seen_a = set(), set()
+
+    def _add_abs(target_list, seen_set, p_name, pos_abbr, raw_st, raw_reason):
+        clean_n = str(p_name or "").strip()
+        if not clean_n or clean_n.lower() in seen_set:
+            return
+        seen_set.add(clean_n.lower())
+        sev_code, sev_lbl, weight = _classify_absence_status(raw_st, raw_reason)
+        target_list.append({
+            "name": clean_n,
+            "position": _translate_pos(pos_abbr) if pos_abbr else "",
+            "status": sev_code,
+            "status_label": sev_lbl,
+            "reason": _translate_injury_reason_ar(raw_reason),
+            "weight": weight
+        })
+
+    # 1. استخراج الإصابات المباشرة من ملخص المباراة في ESPN إن وُجدت
+    if isinstance(summary, dict) and isinstance(summary.get("injuries"), list):
+        for team_blk in summary["injuries"]:
+            if not isinstance(team_blk, dict):
+                continue
+            blk_tid = str((team_blk.get("team") or {}).get("id") or "")
+            is_home_blk = (blk_tid and blk_tid == h_tid)
+            is_away_blk = (blk_tid and blk_tid == a_tid)
+            if not is_home_blk and not is_away_blk:
+                continue
+            t_list = home_abs if is_home_blk else away_abs
+            t_seen = seen_h if is_home_blk else seen_a
+            for inj in (team_blk.get("injuries") or []):
+                if not isinstance(inj, dict):
+                    continue
+                ath = inj.get("athlete") or {}
+                p_nm = ath.get("displayName") or ath.get("shortName") or ""
+                pos_a = ((ath.get("position") or {}).get("abbreviation") or "") if isinstance(ath.get("position"), dict) else ""
+                det = inj.get("details") if isinstance(inj.get("details"), dict) else {}
+                raw_st = str(inj.get("status") or det.get("fantasyStatus", {}).get("description") or "")
+                raw_rsn = str(det.get("type") or det.get("detail") or inj.get("shortComment") or inj.get("longComment") or "")
+                _add_abs(t_list, t_seen, p_nm, pos_a, raw_st, raw_rsn)
+
+    # 2. استكمال تلقائي من كشوفات الفريقين في ESPN (teams/{id}/roster) عند غياب قائمة الإصابات في الملخص
+    def _pull_roster_injuries(tid):
+        if not tid:
+            return []
+        r_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_code}/teams/{tid}/roster"
+        r_data = fetch_json_fast(r_url, timeout=3.5)
+        if not isinstance(r_data, dict):
+            return []
+        flat = []
+        for entry in (r_data.get("athletes") or []):
+            if isinstance(entry, dict) and isinstance(entry.get("items"), list):
+                flat.extend(entry["items"])
+            elif isinstance(entry, dict):
+                flat.append(entry)
+        found = []
+        for ath in flat:
+            if not isinstance(ath, dict):
+                continue
+            injs = ath.get("injuries") or []
+            if not isinstance(injs, list) or not injs:
+                continue
+            inj0 = injs[0] if isinstance(injs[0], dict) else {}
+            p_nm = ath.get("displayName") or ath.get("fullName") or ""
+            pos_a = ((ath.get("position") or {}).get("abbreviation") or "") if isinstance(ath.get("position"), dict) else ""
+            det = inj0.get("details") if isinstance(inj0.get("details"), dict) else {}
+            raw_st = str(inj0.get("status") or "")
+            raw_rsn = str(det.get("type") or det.get("detail") or inj0.get("shortComment") or inj0.get("longComment") or "")
+            found.append((p_nm, pos_a, raw_st, raw_rsn))
+        return found
+
+    if (not home_abs and h_tid) or (not away_abs and a_tid):
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fh = ex.submit(_pull_roster_injuries, h_tid) if (not home_abs and h_tid) else None
+            fa = ex.submit(_pull_roster_injuries, a_tid) if (not away_abs and a_tid) else None
+            if fh:
+                for p_nm, pos_a, raw_st, raw_rsn in (fh.result() or []):
+                    _add_abs(home_abs, seen_h, p_nm, pos_a, raw_st, raw_rsn)
+            if fa:
+                for p_nm, pos_a, raw_st, raw_rsn in (fa.result() or []):
+                    _add_abs(away_abs, seen_a, p_nm, pos_a, raw_st, raw_rsn)
+
+    home_impact = round(min(0.24, sum(x["weight"] for x in home_abs)), 3)
+    away_impact = round(min(0.24, sum(x["weight"] for x in away_abs)), 3)
+
+    payload = {
+        "home_team": h_label,
+        "away_team": a_label,
+        "home_absences": home_abs[:8],
+        "away_absences": away_abs[:8],
+        "home_count": len(home_abs),
+        "away_count": len(away_abs),
+        "home_impact": home_impact,
+        "away_impact": away_impact
+    }
+    save_to_cache(cache_key, payload)
+    return payload 

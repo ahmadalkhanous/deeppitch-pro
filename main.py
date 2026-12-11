@@ -3,6 +3,7 @@ import time
 import json
 import threading
 import urllib.request
+import re
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
@@ -57,18 +58,46 @@ _MAIN_LOCK = threading.Lock()
 RESPONSE_CACHE = {}
 CACHE_TTL_SECONDS = 1800
 
-TODAYS_MATCHES_CACHE = {}
-TODAY_CACHE_TTL = 35
 LAST_FORCE_REFRESH_TS = {"news": 0.0, "mercato": 0.0, "cards": 0.0}
 FORCE_REFRESH_COOLDOWN = 60  # السماح بالتحديث الإجباري مرة كل 60 ثانية كحد أقصى
+_TRUST_PROXY = os.environ.get("TRUST_PROXY_HEADERS", "0").strip() == "1"
+_ID_SAFE_REGEX = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 _AI_RATE_LIMITS = defaultdict(list)
 
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
+def validate_league_code(league_code: str) -> str:
+    code = (league_code or "").strip().upper()
+    if code not in db.LEAGUE_CODES:
+        raise HTTPException(status_code=400, detail="رمز البطولة غير صالح.")
+    return code
+
+
+def validate_entity_id(raw_id: str, label: str = "id") -> str:
+    val = (raw_id or "").strip()
+    if not val or not _ID_SAFE_REGEX.match(val):
+        raise HTTPException(status_code=400, detail=f"قيمة {label} غير صالحة.")
+    return val
+
+
 def check_ai_rate_limit(request: Request, max_requests: int = 12, window_sec: int = 60):
-    """حماية مسارات الذكاء الاصطناعي من الاستنزاف (حد 12 طلباً في الدقيقة لكل IP)"""
-    fwd = request.headers.get("x-forwarded-for", "")
-    client_ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
+    """حماية مسارات الذكاء الاصطناعي من الاستنزاف دون السماح بتزييف ترويسة IP"""
+    if _TRUST_PROXY:
+        fwd = request.headers.get("x-forwarded-for", "")
+        parts = [p.strip() for p in fwd.split(",") if p.strip()]
+        client_ip = parts[-1] if parts else (request.client.host if request.client else "unknown")
+    else:
+        client_ip = request.client.host if request.client else "unknown"
+
     now_ts = time.time()
     cutoff = now_ts - window_sec
 
@@ -93,6 +122,10 @@ def can_force_refresh(scope_key: str, requested: bool) -> bool:
         return False
     now_ts = time.time()
     with _MAIN_LOCK:
+        if len(LAST_FORCE_REFRESH_TS) > 200:
+            cutoff = now_ts - (FORCE_REFRESH_COOLDOWN * 10)
+            for old_k in [k for k, v in LAST_FORCE_REFRESH_TS.items() if v < cutoff and k not in ("news", "mercato", "cards")]:
+                LAST_FORCE_REFRESH_TS.pop(old_k, None)
         last_ts = LAST_FORCE_REFRESH_TS.get(scope_key, 0.0)
         if (now_ts - last_ts) > FORCE_REFRESH_COOLDOWN:
             LAST_FORCE_REFRESH_TS[scope_key] = now_ts
@@ -127,6 +160,7 @@ def get_leagues():
 
 @app.get("/api/gameweek/{league_code}")
 def get_gameweek_predictions(league_code: str, refresh: bool = False):
+    league_code = validate_league_code(league_code)
     now = time.time()
     cache_key = f"gw_{league_code}"
     allow_refresh = can_force_refresh(cache_key, refresh)
@@ -150,7 +184,8 @@ def get_gameweek_predictions(league_code: str, refresh: bool = False):
             home_elo=f["home_elo"],
             away_elo=f["away_elo"],
             home_form=f.get("home_form"),
-            away_form=f.get("away_form")
+            away_form=f.get("away_form"),
+            league_code=league_code
         )
 
         edge_data = evaluate_tactical_edge(
@@ -217,7 +252,10 @@ def get_gameweek_predictions(league_code: str, refresh: bool = False):
 
 @app.get("/api/standings/{league_code}")
 @app.get("/api/official_standings/{league_code}")
+@app.get("/api/standings/{league_code}")
+@app.get("/api/official_standings/{league_code}")
 def get_official_standings_route(league_code: str, refresh: bool = False):
+    league_code = validate_league_code(league_code)
     allow_refresh = can_force_refresh(f"standings_{league_code}", refresh)
     standings = db.get_official_standings(league_code, force_refresh=allow_refresh)
     return {"status": "success", "standings": standings}
@@ -226,11 +264,18 @@ def get_official_standings_route(league_code: str, refresh: bool = False):
 @app.get("/api/scorers/{league_code}")
 @app.get("/api/top_scorers/{league_code}")
 def get_top_scorers_route(league_code: str, refresh: bool = False):
+    league_code = validate_league_code(league_code)
     allow_refresh = can_force_refresh(f"scorers_{league_code}", refresh)
-    scorers = db.get_top_scorers(league_code, force_refresh=allow_refresh)
-    return {"status": "success", "scorers": scorers} 
-
-
+    leaders = db.get_league_scorers_and_assisters(league_code, force_refresh=allow_refresh)
+    scorers = leaders.get("scorers", [])
+    assists = leaders.get("assists", [])
+    return {
+        "status": "success",
+        "scorers": scorers,
+        "assists": assists,
+        "scorers_count": len(scorers),
+        "assists_count": len(assists)
+    }
 @app.get("/api/safe_accumulator/{league_code}")
 def get_safe_accumulator(league_code: str):
     gw_data = get_gameweek_predictions(league_code)
@@ -286,22 +331,18 @@ def get_safe_accumulator(league_code: str):
 
 @app.get("/api/today_matches")
 @app.get("/api/todays_matches")
-def get_todays_matches(date: str = "", refresh: bool = False):
-    now_ts = time.time()
+def get_todays_matches(date: str = "", refresh: bool = False, tz_offset: int = 180):
     date_key = (date or "today").strip()[:10]
-    ttl = TODAY_CACHE_TTL if date_key == "today" else 300
-    allow_refresh = can_force_refresh(f"today_{date_key}", refresh)
-
-    if not allow_refresh:
-        with _MAIN_LOCK:
-            cached_entry = TODAYS_MATCHES_CACHE.get(date_key)
-        if cached_entry and (now_ts - cached_entry["time"] < ttl):
-            return cached_entry["data"]
+    if date_key != "today" and not re.match(r"^\d{4}-\d{2}-\d{2}$", date_key):
+        date_key = "today"
+    safe_tz = max(-720, min(840, int(tz_offset)))
+    allow_refresh = can_force_refresh(f"today_{date_key}_{safe_tz}", refresh)
 
     try:
         raw_matches = db.get_todays_matches(
             target_date="" if date_key == "today" else date_key,
-            force_refresh=allow_refresh
+            force_refresh=allow_refresh,
+            tz_offset_min=safe_tz
         )
         if not raw_matches or not isinstance(raw_matches, list):
             raw_matches = []
@@ -319,19 +360,14 @@ def get_todays_matches(date: str = "", refresh: bool = False):
         return 2
 
     raw_matches.sort(key=sort_priority)
-
-    payload = {"status": "success", "date": date_key, "matches": raw_matches}
-    with _MAIN_LOCK:
-        TODAYS_MATCHES_CACHE[date_key] = {"data": payload, "time": now_ts}
-        if len(TODAYS_MATCHES_CACHE) > 20:
-            oldest = min(TODAYS_MATCHES_CACHE.keys(), key=lambda k: TODAYS_MATCHES_CACHE[k]["time"])
-            TODAYS_MATCHES_CACHE.pop(oldest, None)
-    return payload  
-
+    return {"status": "success", "date": date_key, "matches": raw_matches}
 
 
 @app.get("/api/match_stats/{league_code}/{match_id}")
+@app.get("/api/match_stats/{league_code}/{match_id}")
 def get_match_stats_route(league_code: str, match_id: str):
+    league_code = validate_league_code(league_code)
+    match_id = validate_entity_id(match_id, "match_id")
     try:
         if hasattr(db, "get_real_match_stats"):
             stats = db.get_real_match_stats(league_code, match_id)
@@ -342,6 +378,9 @@ def get_match_stats_route(league_code: str, match_id: str):
 
         if not stats:
             return {"status": "error", "has_stats": False, "message": "الإحصائيات غير متوفرة لهذا اللقاء"}
+        return {"status": "success", "data": stats}
+    except Exception as e:
+        return {"status": "error", "has_stats": False, "message": str(e)}
         return {"status": "success", "data": stats}
     except Exception as e:
         return {"status": "error", "has_stats": False, "message": str(e)}
@@ -364,8 +403,10 @@ def get_sports_news_route(refresh: bool = False):
 
 @app.get("/api/season_projections/{league_code}")
 def get_season_projections_route(league_code: str, refresh: bool = False):
+    league_code = validate_league_code(league_code)
     allow_refresh = can_force_refresh(f"proj_{league_code}", refresh)
     return {"projections": db.get_season_projections(league_code, force_refresh=allow_refresh)}
+
 
 
 # =========================================================================
@@ -389,6 +430,14 @@ class MatchAnalysisRequest(BaseModel):
 
 @app.post("/api/ai_analysis")
 def generate_ai_tactical_analysis(req: MatchAnalysisRequest, request: Request):
+    cache_key = (
+        f"ai_tactical_v1_{req.home_team.strip().lower()}_{req.away_team.strip().lower()}_"
+        f"{round(req.home_prob)}_{round(req.away_prob)}"
+    )
+    cached_ai, is_fresh = db.get_from_cache(cache_key, ttl=21600)
+    if cached_ai and is_fresh:
+        return {"analysis": cached_ai}
+
     check_ai_rate_limit(request, max_requests=12, window_sec=60)
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
@@ -414,8 +463,9 @@ def generate_ai_tactical_analysis(req: MatchAnalysisRequest, request: Request):
             )
             with urllib.request.urlopen(api_req, timeout=6.0, context=db.SSL_CONTEXT) as res:
                 body = json.loads(res.read().decode("utf-8"))
-                text = body["candidates"][0]["content"]["parts"][0]["text"]
-                return {"analysis": text.strip()}
+                clean_txt = body["candidates"][0]["content"]["parts"][0]["text"].strip()
+                db.save_to_cache(cache_key, clean_txt)
+                return {"analysis": clean_txt}
         except Exception:
             pass
 
@@ -522,12 +572,16 @@ def query_ai_scout(req: ScoutQueryRequest, request: Request):
 # =========================================================================
 # مسار صحيفة الجولة الذكية (AI Matchweek Gazette API)
 # =========================================================================
-
 @app.get("/api/ai_newspaper/{league_code}")
 def get_ai_matchweek_newspaper(league_code: str, request: Request):
+    code = validate_league_code(league_code)
+    cache_key = f"ai_newspaper_v1_{code}"
+    cached_paper, is_fresh = db.get_from_cache(cache_key, ttl=10800)
+    if cached_paper and is_fresh:
+        return cached_paper
+
     check_ai_rate_limit(request, max_requests=10, window_sec=60)
     try:
-        code = (league_code or "PL").upper()
         info = getattr(db, "LEAGUE_CODES", {}).get(code, {})
         league_name = info.get("name", "الدوري")
         flag = info.get("flag", "⚽")
@@ -572,10 +626,12 @@ def get_ai_matchweek_newspaper(league_code: str, request: Request):
                 with urllib.request.urlopen(api_req, timeout=6.0, context=db.SSL_CONTEXT) as res:
                     body = json.loads(res.read().decode("utf-8"))
                     text = body["candidates"][0]["content"]["parts"][0]["text"].strip()
-                    return {
+                    paper_payload = {
                         "headline": f"ملحق الجولة: اشتعال صراع القمة في {league_name}",
                         "content": text
                     }
+                    db.save_to_cache(cache_key, paper_payload)
+                    return paper_payload
             except Exception as e:
                 print(f"⚠️ Gazette Gemini fallback: {e}")
 
@@ -605,6 +661,8 @@ def get_ai_matchweek_newspaper(league_code: str, request: Request):
 
 @app.get("/api/match_lineups/{league_code}/{match_id}")
 def get_match_lineups_route(league_code: str, match_id: str):
+    league_code = validate_league_code(league_code)
+    match_id = validate_entity_id(match_id, "match_id")
     data = db.get_match_lineups(league_code, match_id)
     if not data:
         return {"has_lineups": False}
@@ -613,6 +671,8 @@ def get_match_lineups_route(league_code: str, match_id: str):
 
 @app.get("/api/match_events/{league_code}/{match_id}")
 def get_match_events_route(league_code: str, match_id: str):
+    league_code = validate_league_code(league_code)
+    match_id = validate_entity_id(match_id, "match_id")
     try:
         if hasattr(db, "get_match_events"):
             data = db.get_match_events(league_code, match_id)
@@ -628,19 +688,15 @@ def get_match_events_route(league_code: str, match_id: str):
 # =========================================================================
 @app.get("/api/league_history/{league_code}")
 def get_league_history_route(league_code: str, refresh: bool = False):
+    code = validate_league_code(league_code)
     try:
-        allow_refresh = can_force_refresh(f"hist_{league_code.upper()}", refresh)
-        data = db.get_league_full_history(league_code.upper(), force_refresh=allow_refresh)
+        allow_refresh = can_force_refresh(f"hist_{code}", refresh)
+        data = db.get_league_full_history(code, force_refresh=allow_refresh)
         if data:
             return {"status": "success", "data": data}
         return {"status": "error", "message": "تعذر العثور على بيانات الدوري"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
-
-
-# =========================================================================
-# مسارات استوديو المقارنة الرادارية ومحاكي القمم (Radar Clash Studio API)
-# =========================================================================
 
 class RadarClashRequest(BaseModel):
     league_a: str = "PD"
@@ -652,9 +708,10 @@ class RadarClashRequest(BaseModel):
 
 @app.get("/api/radar_teams/{league_code}")
 def get_radar_teams_route(league_code: str):
+    code = validate_league_code(league_code)
     try:
-        teams = db.get_radar_teams_for_league(league_code.upper())
-        return {"status": "success", "league_code": league_code.upper(), "teams": teams}
+        teams = db.get_radar_teams_for_league(code)
+        return {"status": "success", "league_code": code, "teams": teams}
     except Exception as e:
         return {"status": "error", "teams": [], "message": str(e)}
 
@@ -775,8 +832,10 @@ def simulate_radar_clash(req: RadarClashRequest):
 # =========================================================================
 @app.get("/api/match_momentum/{league_code}/{match_id}")
 def get_match_momentum_route(league_code: str, match_id: str):
+    code = validate_league_code(league_code)
+    mid = validate_entity_id(match_id, "match_id")
     try:
-        data = db.get_match_momentum(league_code.upper(), match_id)
+        data = db.get_match_momentum(code, mid)
         return {"status": "success", "data": data}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -810,6 +869,7 @@ def get_mercato_and_contracts_route(refresh: bool = False):
 # =========================================================================
 @app.get("/api/quiz_bank")
 def get_quiz_arena_bank_route(
+    request: Request,
     league: str = "ALL",
     difficulty: str = "ALL",
     region: str = "ALL",
@@ -818,15 +878,18 @@ def get_quiz_arena_bank_route(
     use_ai: bool = False,
     count: int = 120
 ):
+    if use_ai:
+        check_ai_rate_limit(request, max_requests=8, window_sec=60)
+    safe_count = max(1, min(int(count or 120), 200))
     try:
         data = db.get_quiz_arena_bank(
             league_filter=league,
             difficulty_filter=difficulty,
             region_filter=region,
             category_filter=category,
-            seed_code=seed,
+            seed_code=seed[:24],
             use_ai=use_ai,
-            batch_size=count
+            batch_size=safe_count
         )
         return {
             "status": "success",
@@ -846,28 +909,6 @@ def get_quiz_arena_bank_route(
 # =========================================================================
 
 class StudioAskRequest(BaseModel):
-    league_code: str = "PL"
-    match_id: str
-    pundit_id: str = "tactician"
-    question: str
-
-
-@app.get("/api/ai_studio/{league_code}/{match_id}")
-def get_ai_pundit_studio_route(league_code: str, match_id: str, phase: str = "auto"):
-    try:
-        data = db.get_ai_pundit_studio_analysis(
-            league_code=league_code.upper(),
-            match_id=match_id,
-            requested_phase=phase.lower()
-        )
-        return {"status": "success", "data": data}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
-@app.post("/api/ai_studio_ask")
-
-class StudioAskRequest(BaseModel):
     league_code: str = Field(default="PL", max_length=10)
     match_id: str = Field(..., min_length=1, max_length=40)
     pundit_id: str = Field(default="tactician", max_length=30)
@@ -875,11 +916,14 @@ class StudioAskRequest(BaseModel):
 
 
 @app.get("/api/ai_studio/{league_code}/{match_id}")
-def get_ai_pundit_studio_route(league_code: str, match_id: str, phase: str = "auto"):
+def get_ai_pundit_studio_route(league_code: str, match_id: str, request: Request, phase: str = "auto"):
+    code = validate_league_code(league_code)
+    mid = validate_entity_id(match_id, "match_id")
+    check_ai_rate_limit(request, max_requests=18, window_sec=60)
     try:
         data = db.get_ai_pundit_studio_analysis(
-            league_code=league_code.upper(),
-            match_id=match_id,
+            league_code=code,
+            match_id=mid,
             requested_phase=phase.lower()
         )
         return {"status": "success", "data": data}
@@ -889,11 +933,13 @@ def get_ai_pundit_studio_route(league_code: str, match_id: str, phase: str = "au
 
 @app.post("/api/ai_studio_ask")
 def ask_studio_pundit_route(req: StudioAskRequest, request: Request):
+    code = validate_league_code(req.league_code)
+    mid = validate_entity_id(req.match_id, "match_id")
     check_ai_rate_limit(request, max_requests=12, window_sec=60)
     try:
         res = db.ask_studio_pundit_question(
-            league_code=req.league_code.upper(),
-            match_id=req.match_id,
+            league_code=code,
+            match_id=mid,
             pundit_id=req.pundit_id,
             question=req.question
         )
@@ -901,6 +947,34 @@ def ask_studio_pundit_route(req: StudioAskRequest, request: Request):
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
+@app.get("/api/cards_hub")
+def get_cards_hub_route(
+    sub_type: str = "nations",
+    league: str = "PL",
+    team_id: str = "",
+    team_name: str = "",
+    q: str = "",
+    refresh: bool = False
+):
+    try:
+        st = (sub_type or "nations").strip().lower()
+        allow_refresh = can_force_refresh(f"cards_{st}_{league}", refresh)
+        if st == "nations":
+            items = db.get_live_top_100_nations_cards(force_refresh=allow_refresh)
+        elif st == "clubs":
+            items = db.get_live_clubs_cards(league_code=league, force_refresh=allow_refresh)
+        elif st == "squad":
+            items = db.get_live_club_squad_fifa_cards(
+                league_code=league,
+                team_id=team_id,
+                team_name=team_name,
+                force_refresh=allow_refresh
+            )
+        else:
+            items = db.get_live_players_cards(league_code=league, search_query=q, force_refresh=allow_refresh)
+        return {"status": "success", "items": items}
+    except Exception as e:
+        return {"status": "error", "items": [], "message": str(e)}
  
 @app.get("/api/card_profile_detail")
 def get_card_profile_detail_route(
@@ -929,8 +1003,71 @@ def global_search_route(q: str = ""):
 
 @app.get("/api/club_recent/{league_code}/{team_id}")
 def club_recent_results_route(league_code: str, team_id: str):
+    code = validate_league_code(league_code)
+    tid = validate_entity_id(team_id, "team_id")
     try:
-        items = db.get_club_recent_results(league_code.upper(), team_id)
+        items = db.get_club_recent_results(code, tid)
         return {"status": "success", "matches": items}
     except Exception as e:
         return {"status": "error", "matches": [], "message": str(e)}
+
+@app.get("/api/fixture_h2h/{league_code}/{fixture_id}")
+def fixture_h2h_route(league_code: str, fixture_id: str, home_id: str = "", home_short: str = "المضيف", away_short: str = "الضيف"):
+    code = validate_league_code(league_code)
+    fid = validate_entity_id(fixture_id, "fixture_id")
+    hid = validate_entity_id(home_id, "home_id") if home_id else ""
+    try:
+        data = db.get_real_fixture_h2h(code, fid, hid, home_short[:40], away_short[:40])
+        return {"status": "success", "h2h": data}
+    except Exception as e:
+        return {"status": "error", "h2h": {"is_real": False}, "message": str(e)}
+
+   
+
+class RadarPlayerClashRequest(BaseModel):
+    league_a: str = Field(default="PL", max_length=10)
+    player_a_key: str = Field(default="", max_length=80)
+    league_b: str = Field(default="PD", max_length=10)
+    player_b_key: str = Field(default="", max_length=80)
+
+@app.get("/api/radar_players/{league_code}")
+def get_radar_players_route(league_code: str):
+    code = validate_league_code(league_code)
+    try:
+        players = db.get_radar_players_for_league(code)
+        return {"status": "success", "league_code": code, "players": players}
+    except Exception as e:
+        return {"status": "error", "players": [], "message": str(e)}
+
+
+@app.post("/api/radar_player_clash")
+def compare_radar_players_route(req: RadarPlayerClashRequest):
+    lg_a = validate_league_code(req.league_a)
+    lg_b = validate_league_code(req.league_b)
+    try:
+        result = db.compare_radar_players(lg_a, req.player_a_key, lg_b, req.player_b_key)
+        if not result:
+            return {"status": "error", "message": "تعذر جلب بيانات اللاعبين للمقارنة"}
+        return {"status": "success", **result}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.get("/api/match_absences/{league_code}/{match_id}")
+def get_match_absences_route(
+    league_code: str,
+    match_id: str,
+    home_id: str = "",
+    away_id: str = "",
+    home_name: str = "المضيف",
+    away_name: str = "الضيف"
+):
+    code = validate_league_code(league_code)
+    mid = validate_entity_id(match_id, "match_id")
+    hid = validate_entity_id(home_id, "home_id") if home_id else ""
+    aid = validate_entity_id(away_id, "away_id") if away_id else ""
+    try:
+        data = db.get_match_absences(code, mid, hid, aid, home_name[:50], away_name[:50])
+        return {"status": "success", "data": data}
+    except Exception as e:
+        return {"status": "error", "data": None, "message": str(e)}

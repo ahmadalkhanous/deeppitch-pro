@@ -421,54 +421,7 @@ window.showAppToast = function(msg) {
 // =========================================================
 // البحث العالمي السريع (Global Quick Search) وفتح ملف النادي
 // =========================================================
-window._globalSearchLoading = false;
-
-async function preloadGlobalSearchSources() {
-  if (window._globalSearchLoading) return;
-  const tasks = [];
-  const curLg = (typeof activeLeague !== 'undefined' && activeLeague) ? activeLeague : 'PL';
-
-  if (!window._cachedStandingsData || window._cachedStandingsData.length === 0) {
-    tasks.push(
-      fetch(`/api/official_standings/${curLg}?refresh=false`)
-        .then(r => r.ok ? r.json() : null)
-        .then(d => {
-          const list = d && (d.standings || (Array.isArray(d) ? d : []));
-          if (list && list.length > 0) {
-            window._cachedStandingsData = list;
-            window._cachedStandingsLeague = curLg;
-          }
-        }).catch(() => {})
-    );
-  }
-
-  if (typeof currentNewsItems !== 'undefined' && currentNewsItems.length === 0) {
-    tasks.push(
-      fetch('/api/news?refresh=false')
-        .then(r => r.ok ? r.json() : null)
-        .then(d => { if (d && Array.isArray(d.news)) currentNewsItems = d.news; })
-        .catch(() => {})
-    );
-  }
-
-  if (window._mercatoState && window._mercatoState.transfersList.length === 0) {
-    tasks.push(
-      fetch('/api/mercato?refresh=false')
-        .then(r => r.ok ? r.json() : null)
-        .then(d => {
-          if (d && d.status === 'success') {
-            window._mercatoState.transfersList = d.transfers || [];
-            window._mercatoState.contractsList = d.contracts || [];
-            window._mercatoState.tickerNews = d.ticker || [];
-          }
-        }).catch(() => {})
-    );
-  }
-
-  if (tasks.length === 0) return;
-  window._globalSearchLoading = true;
-  await Promise.all(tasks);
-  window._globalSearchTimer = null;
+window._globalSearchTimer = null;
 window._globalSearchToken = 0;
 window._lastQuickSearchResults = [];
 
@@ -587,7 +540,6 @@ window.runGlobalQuickSearch = function(rawQuery) {
     return;
   }
 
-  // 1. نتائج فورية من مباريات اليوم المحمّلة
   const localMatches = [];
   (window.currentTodayMatches || []).forEach((m, idx) => {
     const hay = `${m.home_team} ${m.away_team} ${m.home_en || ''} ${m.away_en || ''} ${m.league_name}`.toLowerCase();
@@ -604,7 +556,6 @@ window.runGlobalQuickSearch = function(rawQuery) {
 
   renderQuickSearchBox(localMatches, true);
 
-  // 2. استعلام السيرفر /api/search بعد 250ms للبحث الشامل في كل البطولات والمنتخبات والميركاتو والأخبار
   const token = ++window._globalSearchToken;
   window._globalSearchTimer = setTimeout(async () => {
     try {
@@ -671,12 +622,14 @@ window.runGlobalQuickSearch = function(rawQuery) {
     }
   }, 250);
 };
-};
 
 // تفعيل التوجيه بالرابط وزر الرجوع التلقائي بشكل متزامن مع النوافذ
 window.addEventListener('hashchange', () => {
   document.querySelectorAll('.modal-overlay').forEach(m => {
-    if (m.style.display === 'flex') m.style.display = 'none';
+    if (m.style.display === 'flex') {
+      if (m.id && typeof window.closeModal === 'function') window.closeModal(m.id);
+      else m.style.display = 'none';
+    }
   });
   document.body.style.overflow = '';
   document.documentElement.style.overflow = '';
@@ -813,13 +766,47 @@ window._todayLeagueFilter = 'ALL';
 window._todaySelectedDateKey = 'today'; // 'today' | 'YYYY-MM-DD'
 window._collapsedLeagueGroups = {};
 
-function computeIsoDateOffset(daysOffset) {
-  const d = new Date();
-  d.setDate(d.getDate() + daysOffset);
+window._calendarAnchorIso = '';
+window._calendarPickerOpen = false;
+window._calendarPickerYear = null;
+window._calendarPickerMonth = null;
+
+function formatLocalIsoDate(d) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+function parseIsoLocal(isoStr) {
+  if (!isoStr || isoStr === 'today') {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
+  }
+  const parts = String(isoStr).split('-').map(Number);
+  if (parts.length === 3 && !parts.some(isNaN)) {
+    return new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0);
+  }
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
+}
+
+function addDaysToIso(isoStr, daysDelta) {
+  const d = parseIsoLocal(isoStr);
+  d.setDate(d.getDate() + daysDelta);
+  return formatLocalIsoDate(d);
+}
+
+function computeIsoDateOffset(daysOffset) {
+  return addDaysToIso('today', daysOffset);
+}
+
+function getActiveSelectedIso() {
+  const todayIso = computeIsoDateOffset(0);
+  if (!window._todaySelectedDateKey || window._todaySelectedDateKey === 'today') return todayIso;
+  if (window._todaySelectedDateKey === 'yesterday') return computeIsoDateOffset(-1);
+  if (window._todaySelectedDateKey === 'tomorrow') return computeIsoDateOffset(1);
+  return window._todaySelectedDateKey;
 }
 
 function renderWeekDateStrip() {
@@ -827,48 +814,156 @@ function renderWeekDateStrip() {
   if (!strip) return;
 
   const todayIso = computeIsoDateOffset(0);
-  const activeKey = window._todaySelectedDateKey === 'today'
-    ? todayIso
-    : (window._todaySelectedDateKey === 'yesterday'
-      ? computeIsoDateOffset(-1)
-      : (window._todaySelectedDateKey === 'tomorrow'
-        ? computeIsoDateOffset(1)
-        : window._todaySelectedDateKey));
+  const yesterdayIso = computeIsoDateOffset(-1);
+  const tomorrowIso = computeIsoDateOffset(1);
+  const activeIso = getActiveSelectedIso();
+
+  if (!window._calendarAnchorIso) {
+    window._calendarAnchorIso = activeIso;
+  }
+
+  const anchorDate = parseIsoLocal(window._calendarAnchorIso);
+  const monthLabel = document.getElementById('dp-cal-month-label');
+  if (monthLabel) {
+    monthLabel.innerText = anchorDate.toLocaleDateString('ar-EG', { month: 'long', year: 'numeric' });
+  }
+
+  const backTodayBtn = document.getElementById('dp-back-today-btn');
+  if (backTodayBtn) {
+    backTodayBtn.style.display = (activeIso !== todayIso || window._calendarAnchorIso !== todayIso) ? 'inline-flex' : 'none';
+  }
 
   const offsets = [-3, -2, -1, 0, 1, 2, 3];
   const dayNames = ['أحد', 'إثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'];
-  let matchedInStrip = false;
 
   strip.innerHTML = offsets.map(off => {
-    const dt = new Date();
+    const dt = parseIsoLocal(window._calendarAnchorIso);
     dt.setDate(dt.getDate() + off);
-    const iso = computeIsoDateOffset(off);
-    const isActive = (iso === activeKey);
-    if (isActive) matchedInStrip = true;
+    const iso = formatLocalIsoDate(dt);
+    const isActive = (iso === activeIso);
+    const isToday = (iso === todayIso);
 
     let label = dayNames[dt.getDay()];
-    if (off === -1) label = 'أمس';
-    else if (off === 0) label = 'اليوم';
-    else if (off === 1) label = 'غداً';
+    if (iso === yesterdayIso) label = 'أمس';
+    else if (isToday) label = 'اليوم';
+    else if (iso === tomorrowIso) label = 'غداً';
 
     const dayNum = dt.getDate();
-    const keyParam = (off === 0) ? 'today' : iso;
+    const keyParam = isToday ? 'today' : iso;
 
     return `
-      <button type="button" class="dp-week-day-btn ${isActive ? 'active' : ''} ${off === 0 ? 'is-today' : ''}" data-iso="${iso}" onclick="selectMatchCenterDate('${keyParam}')">
+      <button type="button" class="dp-week-day-btn ${isActive ? 'active' : ''} ${isToday ? 'is-today' : ''}" data-iso="${iso}" onclick="selectMatchCenterDate('${keyParam}')">
         <span class="dp-wd-name">${label}</span>
         <span class="dp-wd-num">${dayNum}</span>
       </button>
     `;
   }).join('');
 
-  const calBtn = document.getElementById('dp-cal-trigger-btn');
-  if (calBtn) calBtn.classList.toggle('is-active', !matchedInStrip);
-
-  const activeBtn = strip.querySelector('.dp-week-day-btn.active');
-  if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
-    try { activeBtn.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }); } catch (e) {}
+  if (window._calendarPickerOpen) {
+    renderMonthCalendarPopover();
   }
+}
+
+window.shiftMatchCalendarWeek = function(deltaDays) {
+  const base = window._calendarAnchorIso || getActiveSelectedIso();
+  window._calendarAnchorIso = addDaysToIso(base, deltaDays);
+  renderWeekDateStrip();
+};
+
+window.toggleMatchCalendarPopover = function(forceState) {
+  const panel = document.getElementById('dp-month-calendar-popover');
+  const btn = document.getElementById('dp-cal-trigger-btn');
+  if (!panel) return;
+
+  const nextOpen = (typeof forceState === 'boolean') ? forceState : !window._calendarPickerOpen;
+  window._calendarPickerOpen = nextOpen;
+
+  if (nextOpen) {
+    const activeDt = parseIsoLocal(getActiveSelectedIso());
+    window._calendarPickerYear = activeDt.getFullYear();
+    window._calendarPickerMonth = activeDt.getMonth();
+    panel.style.display = 'block';
+    renderMonthCalendarPopover();
+  } else {
+    panel.style.display = 'none';
+  }
+  if (btn) btn.classList.toggle('is-active', nextOpen);
+};
+
+window.shiftMonthCalendarView = function(deltaMonths) {
+  if (window._calendarPickerYear === null || window._calendarPickerMonth === null) {
+    const d = parseIsoLocal(getActiveSelectedIso());
+    window._calendarPickerYear = d.getFullYear();
+    window._calendarPickerMonth = d.getMonth();
+  }
+  const next = new Date(window._calendarPickerYear, window._calendarPickerMonth + deltaMonths, 1, 12, 0, 0);
+  window._calendarPickerYear = next.getFullYear();
+  window._calendarPickerMonth = next.getMonth();
+  renderMonthCalendarPopover();
+};
+
+function renderMonthCalendarPopover() {
+  const panel = document.getElementById('dp-month-calendar-popover');
+  if (!panel) return;
+
+  const todayIso = computeIsoDateOffset(0);
+  const activeIso = getActiveSelectedIso();
+  const year = window._calendarPickerYear;
+  const month = window._calendarPickerMonth;
+
+  const firstOfMonth = new Date(year, month, 1, 12, 0, 0);
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const startOffset = (firstOfMonth.getDay() + 1) % 7; // البداية من يوم السبت
+  const monthTitle = firstOfMonth.toLocaleDateString('ar-EG', { month: 'long', year: 'numeric' });
+  const weekHeaders = ['سبت', 'أحد', 'إثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة'];
+
+  let cellsHtml = '';
+  for (let i = 0; i < startOffset; i++) {
+    cellsHtml += '<span class="dp-mcal-empty"></span>';
+  }
+  for (let day = 1; day <= daysInMonth; day++) {
+    const dt = new Date(year, month, day, 12, 0, 0);
+    const iso = formatLocalIsoDate(dt);
+    const isToday = (iso === todayIso);
+    const isSelected = (iso === activeIso);
+    const param = isToday ? 'today' : iso;
+    cellsHtml += `
+      <button type="button" class="dp-mcal-day ${isSelected ? 'is-selected' : ''} ${isToday ? 'is-today' : ''}" onclick="selectMatchCenterDate('${param}')">
+        ${day}
+      </button>
+    `;
+  }
+
+  panel.innerHTML = `
+    <div class="dp-mcal-top">
+      <button type="button" class="dp-week-arrow-btn" onclick="shiftMonthCalendarView(-1)" title="الشهر السابق" aria-label="الشهر السابق">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="15" height="15"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+      <strong class="dp-mcal-title">${monthTitle}</strong>
+      <div style="display:flex; align-items:center; gap:5px;">
+        <button type="button" class="dp-week-arrow-btn" onclick="shiftMonthCalendarView(1)" title="الشهر التالي" aria-label="الشهر التالي">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="15" height="15"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <button type="button" class="dp-week-arrow-btn" onclick="toggleMatchCalendarPopover(false)" title="إغلاق الروزنامة" aria-label="إغلاق">×</button>
+      </div>
+    </div>
+
+    <div class="dp-mcal-weekdays">
+      ${weekHeaders.map(w => `<span>${w}</span>`).join('')}
+    </div>
+
+    <div class="dp-mcal-grid">
+      ${cellsHtml}
+    </div>
+
+    <div class="dp-mcal-quickbar">
+      <button type="button" class="dp-mcal-quick-btn" onclick="selectMatchCenterDate('${computeIsoDateOffset(-30)}')">قبل شهر</button>
+      <button type="button" class="dp-mcal-quick-btn" onclick="selectMatchCenterDate('${computeIsoDateOffset(-7)}')">قبل أسبوع</button>
+      <button type="button" class="dp-mcal-quick-btn" onclick="selectMatchCenterDate('${computeIsoDateOffset(-1)}')">أمس</button>
+      <button type="button" class="dp-mcal-quick-btn is-accent" onclick="selectMatchCenterDate('today')">اليوم</button>
+      <button type="button" class="dp-mcal-quick-btn" onclick="selectMatchCenterDate('${computeIsoDateOffset(1)}')">غداً</button>
+    </div>
+  `;
 }
 
 window.selectMatchCenterDate = function(dayKey) {
@@ -879,12 +974,11 @@ window.selectMatchCenterDate = function(dayKey) {
   else if (dayKey === 'tomorrow') dayKey = computeIsoDateOffset(1);
 
   window._todaySelectedDateKey = dayKey;
+  window._calendarAnchorIso = (dayKey === 'today') ? todayIso : dayKey;
   window._todayStatusFilter = 'ALL';
   window._todayLeagueFilter = 'ALL';
 
-  const calInput = document.getElementById('dp-custom-date-input');
-  if (calInput) calInput.value = (dayKey === 'today') ? todayIso : dayKey;
-
+  window.toggleMatchCalendarPopover(false);
   renderWeekDateStrip();
   loadTodayMatches(true);
 };
@@ -1112,15 +1206,24 @@ window._sidebarNewsItems = [];
 
 async function loadHomeQuietHighlightsStrip(forceReload = false) {
   const strip = document.getElementById('today-highlights-strip');
-  if (!strip || (!forceReload && strip.dataset.loaded === '1')) return;
-  strip.dataset.loaded = '1';
+  if (!strip) return;
+  if (!forceReload && (strip.dataset.loaded === '1' || strip.dataset.loading === '1')) return;
+
+  strip.dataset.loading = '1';
 
   try {
     const res = await fetch('/api/news');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     const newsList = (data && data.news) ? data.news.slice(0, 5) : [];
-    if (newsList.length === 0) return;
+    if (newsList.length === 0) {
+      strip.dataset.loading = '0';
+      return;
+    }
+
     window._sidebarNewsItems = newsList;
+    strip.dataset.loaded = '1';
+    strip.dataset.loading = '0';
 
     strip.innerHTML = `
       <div class="dp-side-card">
@@ -1144,7 +1247,17 @@ async function loadHomeQuietHighlightsStrip(forceReload = false) {
         </div>
       </div>
     `;
-  } catch (e) {}
+  } catch (e) {
+    strip.dataset.loading = '0';
+    if (strip.dataset.loaded !== '1') {
+      strip.innerHTML = `
+        <div class="dp-side-card" style="text-align:center;">
+          <div style="font-size:0.8rem; color:var(--muted); margin-bottom:8px;">تعذر تحميل موجز الأخبار حالياً</div>
+          <button type="button" class="retry-btn" onclick="loadHomeQuietHighlightsStrip(true)" style="padding:5px 12px; font-size:0.75rem;">إعادة المحاولة ↻</button>
+        </div>
+      `;
+    }
+  }
 }
 
 async function loadTodayMatches(showSkeleton = false) {
@@ -1174,7 +1287,10 @@ async function loadTodayMatches(showSkeleton = false) {
   }
 
   try {
-    const endpoint = queryDate ? `/api/todays_matches?date=${encodeURIComponent(queryDate)}` : '/api/todays_matches';
+    const tzOffsetMin = -new Date().getTimezoneOffset();
+    const endpoint = queryDate
+      ? `/api/todays_matches?date=${encodeURIComponent(queryDate)}&tz_offset=${encodeURIComponent(tzOffsetMin)}`
+      : `/api/todays_matches?tz_offset=${encodeURIComponent(tzOffsetMin)}`;
     const res = await fetch(endpoint);
     const data = await res.json();
     const matches = data.matches || [];
@@ -1380,9 +1496,11 @@ function renderStandingsTableRows(standings, leagueCode) {
           ${t.gd > 0 ? '+' : ''}${t.gd}
         </td>
         <td style="font-weight:900; color:var(--accent-gold); font-size:1.05rem;">${t.points}</td>
-        <td>
+      <td title="آخر 5 مباريات رسمية في البطولة (من الأقدم يميناً إلى الأحدث يساراً)">
           <div style="display:flex; gap:3px;">
-            ${(t.form || []).map(f => `<span class="badge-f form-${escapeHtml(f).toLowerCase()}">${escapeHtml(f)}</span>`).join('')}
+            ${(t.form && t.form.length > 0)
+              ? t.form.map(f => `<span class="badge-f form-${escapeHtml(f).toLowerCase()}">${escapeHtml(f)}</span>`).join('')
+              : '<span style="color:var(--muted); font-size:0.75rem;">-</span>'}
           </div>
         </td>
       </tr>
@@ -1400,12 +1518,129 @@ window.switchStandingsMobileTab = function(tab) {
   });
 };  
 
+window._cachedLeadersState = {
+  activeTab: 'scorers', // 'scorers' | 'assists'
+  scorers: [],
+  assists: [],
+  searchQuery: ''
+};
+
+function formatArabicGoalsUnit(n) {
+  const num = Number(n) || 0;
+  if (num === 1) return 'هدف';
+  if (num === 2) return 'هدفان';
+  if (num >= 3 && num <= 10) return 'أهداف';
+  return 'هدفاً';
+}
+
+window.switchLeadersTab = function(tab) {
+  const st = window._cachedLeadersState;
+  if (tab === 'assists' && (!st.assists || st.assists.length === 0)) {
+    tab = 'scorers';
+  }
+  st.activeTab = tab;
+
+  const btnSc = document.getElementById('btn-leaders-scorers');
+  const btnAs = document.getElementById('btn-leaders-assists');
+  if (btnSc) btnSc.classList.toggle('active', tab === 'scorers');
+  if (btnAs) btnAs.classList.toggle('active', tab === 'assists');
+
+  const listEl = document.getElementById('top-scorers-list');
+  if (listEl) listEl.scrollTop = 0;
+
+  renderLeadersList();
+};
+
+window.filterLeadersList = function(rawQuery) {
+  window._cachedLeadersState.searchQuery = (rawQuery || '').trim();
+  renderLeadersList();
+};
+
+function getPlayerFallbackAvatar(playerName) {
+  const parts = String(playerName || 'P').trim().split(/\s+/).filter(Boolean);
+  const initials = parts.length >= 2
+    ? (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
+    : (parts[0] ? parts[0].slice(0, 2).toUpperCase() : 'PL');
+  const safeInit = initials.replace(/[^A-Z0-9\u0600-\u06FF]/gi, '') || 'PL';
+  return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='20' fill='%23121a2b'/%3E%3Ctext x='20' y='25' text-anchor='middle' fill='%2310b981' font-family='sans-serif' font-size='13' font-weight='bold'%3E${encodeURIComponent(safeInit)}%3C/text%3E%3C/svg%3E`;
+}
+
+function renderLeadersList() {
+  const container = document.getElementById('top-scorers-list') || document.getElementById('scorers-tbody');
+  const summaryBar = document.getElementById('dp-leaders-summary-bar');
+  if (!container) return;
+
+  const st = window._cachedLeadersState;
+  const isAssists = st.activeTab === 'assists';
+  const sourceList = isAssists ? (st.assists || []) : (st.scorers || []);
+  const q = (st.searchQuery || '').toLowerCase();
+
+  const filtered = q
+    ? sourceList.filter(p => `${p.name || ''} ${p.team || ''}`.toLowerCase().includes(q))
+    : sourceList;
+
+  if (summaryBar) {
+    if (sourceList.length > 0) {
+      summaryBar.style.display = 'flex';
+      summaryBar.innerHTML = q
+        ? `<span>نتائج البحث: <strong>${filtered.length}</strong> من أصل ${sourceList.length}</span>`
+        : `<span>إجمالي ${isAssists ? 'صناع الأهداف' : 'الهدافين'}: <strong>${sourceList.length}</strong> لاعب</span><span>${isAssists ? 'من 1 أسيست فأكثر' : 'من 1 هدف فأكثر'}</span>`;
+    } else {
+      summaryBar.style.display = 'none';
+    }
+  }
+
+  if (filtered.length === 0) {
+    container.innerHTML = `<div class="loading-state" style="padding:26px 10px;">${
+      q ? 'لا يوجد لاعبون مطابقون لبحثك.' : (isAssists ? 'لا توجد إحصائيات صناع أهداف مسجلة حالياً.' : 'لا توجد إحصائيات هدافين مسجلة حالياً.')
+    }</div>`;
+    return;
+  }
+
+  container.innerHTML = filtered.map(s => {
+    const rankNum = Number(s.rank) || 0;
+    const rankBadgeClass = rankNum === 1 ? 'rank-1' : rankNum === 2 ? 'rank-2' : rankNum === 3 ? 'rank-3' : '';
+    const headshotSrc = s.headshot || getPlayerFallbackAvatar(s.name);
+    const avatarHtml = `<img src="${escapeHtml(headshotSrc)}" data-pname="${escapeHtml(s.name)}" class="dp-leader-avatar" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="${escapeHtml(s.name)}" onerror="this.onerror=null; this.src=getPlayerFallbackAvatar(this.dataset.pname);">`;
+
+    const mainVal = isAssists ? (s.assists || 0) : (s.goals || 0);
+    const mainUnit = isAssists ? 'أسيست' : formatArabicGoalsUnit(mainVal);
+    const mainColor = isAssists ? 'var(--accent-cyan)' : 'var(--accent-gold-bright)';
+
+    return `
+      <div class="scorer-row">
+        <div class="dp-leader-player-info">
+          <div class="scorer-rank ${rankBadgeClass}">${escapeHtml(s.rank)}</div>
+          ${avatarHtml}
+          <div class="dp-leader-text">
+            <div class="dp-leader-name">${escapeHtml(s.name)}</div>
+            <div class="dp-leader-sub">
+              <img src="${escapeHtml(s.crest)}" width="15" height="15" loading="lazy" decoding="async" onerror="this.onerror=null; this.style.display='none';">
+              <span class="dp-leader-team">${escapeHtml(s.team)}</span>
+            </div>
+          </div>
+        </div>
+        <div class="dp-leader-stat" style="color:${mainColor};">
+          ${escapeHtml(mainVal)} <span class="dp-leader-unit">${mainUnit}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
 async function loadOfficialStandingsAndScorers(leagueCode, forceRefresh = false) {
   const reqToken = ++window._viewReqToken;
   const tbody = document.getElementById('official-standings-tbody') || document.getElementById('standings-tbody');
   const scorersList = document.getElementById('top-scorers-list') || document.getElementById('scorers-tbody');
   const rules = getLeagueRulesConfig(leagueCode);
   window._activeGroupFilter = 'ALL';
+
+  const searchInp = document.getElementById('dp-leaders-search-input');
+  if (searchInp) searchInp.value = '';
+  window._cachedLeadersState.searchQuery = '';
+
+  const scCntEl = document.getElementById('leaders-scorers-count');
+  const asCntEl = document.getElementById('leaders-assists-count');
 
   const legendBox = document.querySelector('#standings-view .legend-badges');
   if (legendBox) {
@@ -1416,11 +1651,59 @@ async function loadOfficialStandingsAndScorers(leagueCode, forceRefresh = false)
     `;
   }
 
+  const applyRenderedData = (standings, scorers, assists) => {
+    window._cachedStandingsData = standings;
+    window._cachedStandingsLeague = leagueCode;
+    renderStandingsTableRows(standings, leagueCode);
+
+    window._cachedLeadersState.scorers = scorers;
+    window._cachedLeadersState.assists = assists;
+
+    if (scCntEl) scCntEl.innerText = scorers.length;
+    if (asCntEl) asCntEl.innerText = assists.length;
+
+    const btnAssists = document.getElementById('btn-leaders-assists');
+    const mobileBtn = document.getElementById('dp-mobile-leaders-btn');
+    if (assists.length > 0) {
+      if (btnAssists) btnAssists.style.display = 'inline-flex';
+      if (mobileBtn) mobileBtn.innerText = 'الهدافون وصناع الأهداف';
+    } else {
+      if (btnAssists) btnAssists.style.display = 'none';
+      if (mobileBtn) mobileBtn.innerText = 'قائمة الهدافين';
+      if (window._cachedLeadersState.activeTab === 'assists') {
+        window._cachedLeadersState.activeTab = 'scorers';
+      }
+    }
+    switchLeadersTab(window._cachedLeadersState.activeTab);
+  };
+
+  const cacheKey = `st_sc_${leagueCode}`;
+  if (
+    !forceRefresh &&
+    typeof BROWSER_CACHE !== 'undefined' &&
+    BROWSER_CACHE.standings &&
+    BROWSER_CACHE.standings[leagueCode] &&
+    BROWSER_CACHE.scorers &&
+    BROWSER_CACHE.scorers[leagueCode] &&
+    typeof isBrowserCacheFresh === 'function' &&
+    isBrowserCacheFresh(cacheKey)
+  ) {
+    const cachedLeaders = BROWSER_CACHE.scorers[leagueCode];
+    applyRenderedData(
+      BROWSER_CACHE.standings[leagueCode],
+      cachedLeaders.scorers || [],
+      cachedLeaders.assists || []
+    );
+    return;
+  }
+
+  if (scCntEl) scCntEl.innerText = '...';
+  if (asCntEl) asCntEl.innerText = '...';
   if (tbody) {
     tbody.innerHTML = '<tr><td colspan="10" class="loading-state">جاري سحب الترتيب الرسمي المباشر من الـ API...</td></tr>';
   }
   if (scorersList) {
-    scorersList.innerHTML = '<div class="loading-state">جاري سحب قائمة الهدافين...</div>';
+    scorersList.innerHTML = '<div class="loading-state">جاري سحب جميع هدافي وصناع أهداف البطولة...</div>';
   }
 
   try {
@@ -1435,44 +1718,18 @@ async function loadOfficialStandingsAndScorers(leagueCode, forceRefresh = false)
 
     const standings = sData.standings || (Array.isArray(sData) ? sData : []);
     const scorers = scData.scorers || (Array.isArray(scData) ? scData : []);
+    const assists = scData.assists || [];
 
-    window._cachedStandingsData = standings;
-    window._cachedStandingsLeague = leagueCode;
-    renderStandingsTableRows(standings, leagueCode);
-
-    if (scorersList) {
-      if (scorers.length === 0) {
-        scorersList.innerHTML = '<div class="loading-state">لا توجد إحصائيات هدافين مسجلة حالياً.</div>';
-      } else {
-        scorersList.innerHTML = scorers.map(s => {
-          let rankBadgeClass = s.rank === 1 ? 'rank-1' : s.rank === 2 ? 'rank-2' : s.rank === 3 ? 'rank-3' : '';
-          let avatarHtml = s.headshot
-            ? `<img src="${escapeHtml(s.headshot)}" width="34" height="34" style="border-radius:50%; object-fit:cover; background:var(--surface-inset); border:1px solid var(--card-border);" onerror="this.onerror=null; this.style.display='none';">`
-            : '';
-
-          return `
-            <div class="scorer-row">
-              <div style="display:flex; align-items:center; gap:10px;">
-                <div class="scorer-rank ${rankBadgeClass}">${escapeHtml(s.rank)}</div>
-                ${avatarHtml}
-                <div>
-                  <div style="font-weight:800; font-size:0.9rem;">${escapeHtml(s.name)}</div>
-                  <div style="font-size:0.75rem; color:var(--muted); display:flex; align-items:center; gap:5px;">
-                    <img src="${escapeHtml(s.crest)}" width="14" height="14" onerror="this.onerror=null; this.style.display='none';">
-                    <span>${escapeHtml(s.team)}</span>
-                  </div>
-                </div>
-              </div>
-              <div style="font-size:1.2rem; font-weight:900; color:var(--accent-gold);">
-                ${escapeHtml(s.goals)} <span style="font-size:0.75rem; color:var(--muted); font-weight:400;">أهداف</span>
-              </div>
-            </div>
-          `;
-        }).join('');
-      }
+    if (typeof BROWSER_CACHE !== 'undefined' && standings.length > 0) {
+      BROWSER_CACHE.standings[leagueCode] = standings;
+      BROWSER_CACHE.scorers[leagueCode] = { scorers, assists };
+      if (typeof touchBrowserCache === 'function') touchBrowserCache(cacheKey);
     }
+
+    applyRenderedData(standings, scorers, assists);
   } catch (e) {
     if (tbody) tbody.innerHTML = '<tr><td colspan="10" class="loading-state" style="color:var(--accent-red);">تعذر جلب بيانات الترتيب.</td></tr>';
+    if (scorersList) scorersList.innerHTML = '<div class="loading-state" style="color:var(--accent-red);">تعذر جلب قائمة الهدافين وصناع الأهداف.</div>';
   }
 }
 
@@ -1580,7 +1837,6 @@ async function loadProjections(leagueCode, forceRefresh = false) {
   const tbody = document.getElementById('projections-tbody');
   if (!tbody) return;
   const reqToken = ++window._viewReqToken;
-  
 
   const rules = getLeagueRulesConfig(leagueCode);
   window._activeGroupFilter = 'ALL';
@@ -1595,21 +1851,39 @@ async function loadProjections(leagueCode, forceRefresh = false) {
     ths[7].innerText = rules.projHeaders.rel;
   }
 
+  const cacheKey = `proj_${leagueCode}`;
+  if (
+    !forceRefresh &&
+    typeof BROWSER_CACHE !== 'undefined' &&
+    BROWSER_CACHE.projections &&
+    BROWSER_CACHE.projections[leagueCode] &&
+    BROWSER_CACHE.projections[leagueCode].length > 0 &&
+    typeof isBrowserCacheFresh === 'function' &&
+    isBrowserCacheFresh(cacheKey)
+  ) {
+    window._cachedProjData = BROWSER_CACHE.projections[leagueCode];
+    renderProjectionsTableRows(window._cachedProjData, leagueCode);
+    return;
+  }
+
   tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:35px; color:var(--muted);">جاري تشغيل محاكي مونت كارلو ومحاكاة 1,500 موسم افتراضي...</td></tr>';
 
-try {
+  try {
     const res = await fetch(`/api/season_projections/${leagueCode}?refresh=${forceRefresh}`);
     const data = await res.json();
     if (reqToken !== window._viewReqToken) return;
-    let dataList = data.projections || [];
+    const dataList = data.projections || [];
 
     window._cachedProjData = dataList;
+    if (typeof BROWSER_CACHE !== 'undefined' && dataList.length > 0) {
+      BROWSER_CACHE.projections[leagueCode] = dataList;
+      if (typeof touchBrowserCache === 'function') touchBrowserCache(cacheKey);
+    }
     renderProjectionsTableRows(dataList, leagueCode);
   } catch (e) {
     tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--accent-red);">فشل جلب بيانات المحاكاة، يرجى المحاولة لاحقاً.</td></tr>';
   }
 }
-
 
 
 // =========================================================
@@ -1661,7 +1935,8 @@ const CARDS_LEAGUES_BAR = [
   { code: 'CAF', flag: '🌍', name: 'أبطال أفريقيا',    label: '🌍 أبطال أفريقيا' },
   { code: 'DED', flag: '🇳🇱', name: 'الدوري الهولندي',  label: '🇳🇱 الدوري الهولندي' },
   { code: 'PPL', flag: '🇵🇹', name: 'الدوري البرتغالي', label: '🇵🇹 الدوري البرتغالي' },
-  { code: 'TSL', flag: '🇹🇷', name: 'الدوري التركي',    label: '🇹🇷 الدوري التركي' }
+  { code: 'TSL', flag: '🇹🇷', name: 'الدوري التركي',    label: '🇹🇷 الدوري التركي' },
+  { code: 'UNL', flag: '🇪🇺', name: 'دوري الأمم الأوروبية', label: '🇪🇺 دوري الأمم الأوروبية' }
 ];
 
 function injectCardsHubCustomStyles() {
@@ -1822,9 +2097,9 @@ function renderCardsHubSkeleton() {
       ? `
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; background:linear-gradient(90deg, rgba(0,230,118,0.14), rgba(0,210,255,0.08)); border:1px solid var(--accent-green); border-radius:14px; padding:10px 14px; margin-top:10px;">
           <div style="display:flex; align-items:center; gap:10px;">
-            ${st.selectedClubCrest ? `<img src="${st.selectedClubCrest}" width="32" height="32" style="object-fit:contain;">` : ''}
+            ${st.selectedClubCrest ? `<img src="${escapeHtml(st.selectedClubCrest)}" width="32" height="32" style="object-fit:contain;">` : ''}
             <div>
-              <div style="font-weight:900; font-size:0.95rem; color:#fff;">بطاقات لاعبي نادي ${st.selectedClubName} (FIFA Cards)</div>
+              <div style="font-weight:900; font-size:0.95rem; color:var(--text);">بطاقات لاعبي نادي ${escapeHtml(st.selectedClubName)} (FIFA Cards)</div>
               <div style="font-size:0.74rem; color:var(--accent-gold); font-weight:700;">اضغط على أي لاعب لفتح بطاقته الكاملة وطاقاته وتفاصيله الجسدية</div>
             </div>
           </div>
@@ -2123,8 +2398,7 @@ async function openEntityHistoryModal(entityType, encodedRawName, encodedArName,
   body.innerHTML = `
     <div class="loading-state" style="padding:40px 15px;">
       <div style="font-size:2rem; margin-bottom:10px;">🏆</div>
-      <div style="color:var(--accent-gold); font-weight:900;">جاري سحب سجل البطولات التاريخي وأساطير (${arName}) حياً من الـ API...</div>
-    </div>
+      <div style="color:var(--accent-gold); font-weight:900;">جاري سحب سجل البطولات التاريخي وأساطير (${escapeHtml(arName)}) حياً من الـ API...</div>
   `;
 
   try {
@@ -2166,9 +2440,9 @@ async function openEntityHistoryModal(entityType, encodedRawName, encodedArName,
 
     const squadJumpBtn = (entityType === 'club' && teamId)
       ? `<button class="ai-btn"
-            data-league="${extraInfo}"
+            data-league="${escapeHtml(extraInfo)}"
             data-team-id="${escapeHtml(teamId)}"
-            data-team-name="${arName}"
+            data-team-name="${escapeHtml(arName)}"
             data-team-crest="${escapeHtml(imgUrl)}"
             onclick="jumpFromClubModalToSquad(this.dataset.league, this.dataset.teamId, this.dataset.teamName, this.dataset.teamCrest)"
             style="width:100%; margin-top:12px; padding:10px; font-size:0.86rem;">
@@ -2281,8 +2555,6 @@ async function loadClubRecentMatchesIntoModal(leagueCode, teamId) {
 // الصندوق المنبثق لبطاقة اللاعب التفصيلية (FIFA Player Modal)
 // =========================================================
 function openFifaPlayerModal(playerIdx) {
-
-
   const p = (window._cardsHubState._filteredPlayers || [])[playerIdx];
   if (!p) return;
 
@@ -2291,8 +2563,9 @@ function openFifaPlayerModal(playerIdx) {
   if (!modal || !body) return;
 
   const f = p.fifa || { pac: 80, sho: 75, pas: 78, dri: 80, def: 65, phy: 76 };
+  const ovr = p.overall || f.overall || 82;
 
- const statBarRow = (label, val, col) => `
+  const statBarRow = (label, val, col) => `
     <div style="margin-bottom:9px;">
       <div style="display:flex; justify-content:space-between; font-size:0.82rem; font-weight:800; margin-bottom:4px;">
         <span style="color:var(--text-secondary);">${label}</span>
@@ -2301,6 +2574,75 @@ function openFifaPlayerModal(playerIdx) {
       <div style="height:8px; background:var(--surface-inset); border-radius:99px; overflow:hidden; border:1px solid var(--card-border);">
         <div style="width:${Math.min(100, Number(val) || 0)}%; height:100%; background:${col}; border-radius:99px;"></div>
       </div>
+    </div>
+  `;
+
+  body.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:14px; border-bottom:1px solid var(--card-border); padding-bottom:14px; margin-bottom:16px; flex-wrap:wrap; padding-left:38px;">
+      <div style="display:flex; align-items:center; gap:14px; min-width:0;">
+        <img src="${escapeHtml(p.avatar)}" width="72" height="72" style="object-fit:cover; border-radius:50%; background:var(--surface-inset); border:2px solid var(--accent-gold); flex-shrink:0;" onerror="this.onerror=null; this.src=window.DEFAULT_CLUB_CREST;">
+        <div style="min-width:0;">
+          <h3 style="font-size:1.25rem; font-weight:900; color:var(--text); margin:0;">${escapeHtml(p.name)}</h3>
+          <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-top:5px; font-size:0.8rem; color:var(--accent-cyan); font-weight:800;">
+            ${p.club_crest ? `<img src="${escapeHtml(p.club_crest)}" width="20" height="20" style="object-fit:contain;" onerror="this.style.display='none'">` : ''}
+            <span>${escapeHtml(p.club || '')}</span>
+            <span>•</span>
+            <span>${escapeHtml(p.position || p.pos_abbr || '')}</span>
+            <span>•</span>
+            <span style="color:var(--accent-gold-bright);">#${escapeHtml(p.jersey || '-')}</span>
+          </div>
+        </div>
+      </div>
+
+      <div style="background:var(--accent-gold-soft); border:1.5px solid var(--accent-gold); color:var(--accent-gold-bright); padding:6px 15px; border-radius:14px; text-align:center; flex-shrink:0;">
+        <div style="font-size:0.65rem; font-weight:800;">التقييم العام</div>
+        <div style="font-size:1.45rem; font-weight:900; line-height:1.1;">${escapeHtml(ovr)}</div>
+        <div style="font-size:0.68rem; font-weight:800; color:var(--text-secondary);">${escapeHtml(p.pos_abbr || 'CM')}</div>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(115px, 1fr)); gap:8px; margin-bottom:14px;">
+      <div class="dp-modal-subpanel" style="text-align:center;">
+        <div style="font-size:0.7rem; color:var(--muted);">الجنسية</div>
+        <div style="font-weight:800; color:var(--text); margin-top:2px;">${escapeHtml(p.nationality || 'دولي')}</div>
+      </div>
+      <div class="dp-modal-subpanel" style="text-align:center;">
+        <div style="font-size:0.7rem; color:var(--muted);">العمر</div>
+        <div style="font-weight:800; color:var(--text); margin-top:2px;">${escapeHtml(p.age || '-')} سنة</div>
+      </div>
+      <div class="dp-modal-subpanel" style="text-align:center;">
+        <div style="font-size:0.7rem; color:var(--muted);">الطول</div>
+        <div style="font-weight:800; color:var(--text); margin-top:2px;">${escapeHtml(p.height || '180 سم')}</div>
+      </div>
+      <div class="dp-modal-subpanel" style="text-align:center;">
+        <div style="font-size:0.7rem; color:var(--muted);">الوزن</div>
+        <div style="font-weight:800; color:var(--text); margin-top:2px;">${escapeHtml(p.weight || '74 كغ')}</div>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; margin-bottom:16px;">
+      <div class="dp-modal-panel" style="text-align:center; padding:10px;">
+        <div style="font-size:0.72rem; color:var(--muted); font-weight:700;">المشاركات</div>
+        <div style="font-size:1.2rem; font-weight:900; color:var(--accent-cyan); margin-top:2px;">${escapeHtml(p.matches || 0)}</div>
+      </div>
+      <div class="dp-modal-panel" style="text-align:center; padding:10px;">
+        <div style="font-size:0.72rem; color:var(--muted); font-weight:700;">الأهداف ⚽</div>
+        <div style="font-size:1.2rem; font-weight:900; color:var(--accent-green); margin-top:2px;">${escapeHtml(p.goals || 0)}</div>
+      </div>
+      <div class="dp-modal-panel" style="text-align:center; padding:10px;">
+        <div style="font-size:0.72rem; color:var(--muted); font-weight:700;">صناعة الأهداف 🎯</div>
+        <div style="font-size:1.2rem; font-weight:900; color:var(--accent-gold-bright); margin-top:2px;">${escapeHtml(p.assists || 0)}</div>
+      </div>
+    </div>
+
+    <div class="dp-modal-panel">
+      <h4 style="font-size:0.9rem; color:var(--accent-gold-bright); margin-bottom:12px;">🎮 تفاصيل بطاقة الطاقات (FIFA Attributes):</h4>
+      ${statBarRow('⚡ السرعة (PAC)', f.pac, 'var(--accent-green)')}
+      ${statBarRow('🎯 التسديد والهجوم (SHO)', f.sho, 'var(--accent-gold-bright)')}
+      ${statBarRow('📐 التمرير والرؤية (PAS)', f.pas, 'var(--accent-cyan)')}
+      ${statBarRow('🪄 المراوغة والتحكم (DRI)', f.dri, 'var(--accent-green)')}
+      ${statBarRow('🛡️ الصلابة الدفاعية (DEF)', f.def, 'var(--accent-purple)')}
+      ${statBarRow('💪 القوة البدنية (PHY)', f.phy, 'var(--accent-gold)')}
     </div>
   `;
 
@@ -2667,9 +3009,84 @@ async function fetchRadarLeagueTeams(leagueCode) {
   return [];
 }
 
+window._radarStudioMode = 'clubs'; // 'clubs' | 'players'
+window._radarPlayersCache = {};
+window._radarPlayerState = {
+  leagueA: 'PL',
+  playerA: '',
+  leagueB: 'PD',
+  playerB: ''
+};
+
+window.switchRadarStudioMode = function(mode) {
+  window._radarStudioMode = mode === 'players' ? 'players' : 'clubs';
+  initRadarClashStudio();
+};
+
 async function initRadarClashStudio() {
   const container = document.getElementById('radar-studio-container');
   if (!container) return;
+
+  const isPlayers = window._radarStudioMode === 'players';
+  const modeSwitcherHtml = `
+    <div class="dp-subtabs" style="margin-bottom:14px;">
+      <button type="button" class="dp-subtab-btn ${!isPlayers ? 'active' : ''}" onclick="switchRadarStudioMode('clubs')">🏟️ رادار مقارنة الأندية</button>
+      <button type="button" class="dp-subtab-btn ${isPlayers ? 'active' : ''}" onclick="switchRadarStudioMode('players')">⭐ رادار مقارنة اللاعبين (PvP)</button>
+    </div>
+  `;
+
+  if (isPlayers) {
+    const pOptA = RADAR_LEAGUE_LIST.map(l =>
+      `<option value="${l.code}" ${l.code === window._radarPlayerState.leagueA ? 'selected' : ''}>${l.name}</option>`
+    ).join('');
+    const pOptB = RADAR_LEAGUE_LIST.map(l =>
+      `<option value="${l.code}" ${l.code === window._radarPlayerState.leagueB ? 'selected' : ''}>${l.name}</option>`
+    ).join('');
+
+    container.innerHTML = `
+      ${modeSwitcherHtml}
+      <div class="radar-studio-card">
+        <div class="radar-presets-bar">
+          <span style="font-size:0.78rem; color:var(--muted); font-weight:800;">⚡ قمم النجوم الجاهزة:</span>
+          <button type="button" class="radar-preset-chip" onclick="applyPlayerRadarPreset('PL', 0, 'PD', 0)">هداف البريميرليغ ⚔️ هداف الليغا</button>
+          <button type="button" class="radar-preset-chip" onclick="applyPlayerRadarPreset('PD', 0, 'BL1', 0)">هداف الليغا ⚔️ هداف البوندسليغا</button>
+          <button type="button" class="radar-preset-chip" onclick="applyPlayerRadarPreset('PL', 0, 'UCL', 0)">نجم إنجلترا ⚔️ هداف أبطال أوروبا</button>
+          <button type="button" class="radar-preset-chip" onclick="applyPlayerRadarPreset('SA', 0, 'FL1', 0)">هداف الكالتشيو ⚔️ هداف الفرنسي</button>
+        </div>
+
+        <div class="radar-selectors-grid">
+          <div class="radar-team-picker picker-a">
+            <div class="picker-badge" style="color:var(--accent-green);">🟢 النجم الأول (Player A)</div>
+            <div class="picker-row">
+              <select id="radar-p-league-a" onchange="onRadarPlayerLeagueChange('A')">${pOptA}</select>
+              <select id="radar-p-select-a" onchange="triggerPlayerRadarClash()"></select>
+            </div>
+          </div>
+
+          <div class="radar-vs-controls">
+            <div class="vs-circle-badge">VS</div>
+            <span style="font-size:0.72rem; color:var(--muted); font-weight:700;">مقارنة إحصائية حية</span>
+          </div>
+
+          <div class="radar-team-picker picker-b">
+            <div class="picker-badge" style="color:var(--accent-cyan);">🔵 النجم الثاني (Player B)</div>
+            <div class="picker-row">
+              <select id="radar-p-league-b" onchange="onRadarPlayerLeagueChange('B')">${pOptB}</select>
+              <select id="radar-p-select-b" onchange="triggerPlayerRadarClash()"></select>
+            </div>
+          </div>
+        </div>
+
+        <div id="radar-player-output">
+          <div class="loading-state">جاري سحب إحصائيات النجوم ورسم المخطط الراداري السداسي...</div>
+        </div>
+      </div>
+    `;
+
+    await Promise.all([populatePlayerRadarDropdown('A'), populatePlayerRadarDropdown('B')]);
+    await triggerPlayerRadarClash();
+    return;
+  }
 
   const leagueOptionsA = RADAR_LEAGUE_LIST.map(l =>
     `<option value="${l.code}" ${l.code === window._radarState.leagueA ? 'selected' : ''}>${l.name}</option>`
@@ -2680,6 +3097,7 @@ async function initRadarClashStudio() {
   ).join('');
 
   container.innerHTML = `
+    ${modeSwitcherHtml}
     <div class="radar-studio-card">
       <div class="radar-presets-bar">
         <span style="font-size:0.78rem; color:var(--muted); font-weight:800;">🔥 قمم جاهزة بنقرة:</span>
@@ -2726,6 +3144,220 @@ async function initRadarClashStudio() {
   await Promise.all([populateTeamDropdown('A'), populateTeamDropdown('B')]);
   await triggerRadarClash();
 }
+
+async function fetchRadarLeaguePlayers(leagueCode) {
+  if (window._radarPlayersCache[leagueCode] && window._radarPlayersCache[leagueCode].length > 0) {
+    return window._radarPlayersCache[leagueCode];
+  }
+  try {
+    const res = await fetch(`/api/radar_players/${encodeURIComponent(leagueCode)}`);
+    const data = await res.json();
+    if (data && data.status === 'success' && Array.isArray(data.players)) {
+      window._radarPlayersCache[leagueCode] = data.players;
+      return data.players;
+    }
+  } catch (e) {}
+  return [];
+}
+
+async function populatePlayerRadarDropdown(side, pickIdx = null) {
+  const isA = side === 'A';
+  const lgSel = document.getElementById(isA ? 'radar-p-league-a' : 'radar-p-league-b');
+  const pSel = document.getElementById(isA ? 'radar-p-select-a' : 'radar-p-select-b');
+  if (!lgSel || !pSel) return;
+
+  const lgCode = lgSel.value;
+  if (isA) window._radarPlayerState.leagueA = lgCode;
+  else window._radarPlayerState.leagueB = lgCode;
+
+  pSel.innerHTML = '<option value="">جاري التحميل...</option>';
+  const players = await fetchRadarLeaguePlayers(lgCode);
+  if (!players.length) {
+    pSel.innerHTML = '<option value="">لا تتوفر بيانات لاعبين</option>';
+    return;
+  }
+
+  let targetKey = isA ? window._radarPlayerState.playerA : window._radarPlayerState.playerB;
+  if (pickIdx !== null && players[pickIdx]) {
+    targetKey = players[pickIdx].key;
+  } else if (!targetKey || !players.some(p => String(p.key) === String(targetKey))) {
+    const defIdx = (!isA && window._radarPlayerState.leagueA === window._radarPlayerState.leagueB && players.length > 1) ? 1 : 0;
+    targetKey = players[defIdx].key;
+  }
+
+  pSel.innerHTML = players.map(p => {
+    const sel = String(p.key) === String(targetKey) ? 'selected' : '';
+    return `<option value="${escapeHtml(p.key)}" ${sel}>#${p.rank} ${escapeHtml(p.name)} (${escapeHtml(p.team)}) • ${p.goals}⚽/${p.assists}🎯</option>`;
+  }).join('');
+
+  if (isA) window._radarPlayerState.playerA = pSel.value;
+  else window._radarPlayerState.playerB = pSel.value;
+}
+
+window.onRadarPlayerLeagueChange = async function(side) {
+  if (side === 'A') window._radarPlayerState.playerA = '';
+  else window._radarPlayerState.playerB = '';
+  await populatePlayerRadarDropdown(side);
+  await triggerPlayerRadarClash();
+};
+
+window.applyPlayerRadarPreset = async function(lgA, idxA, lgB, idxB) {
+  window._radarPlayerState.leagueA = lgA;
+  window._radarPlayerState.leagueB = lgB;
+  const selA = document.getElementById('radar-p-league-a');
+  const selB = document.getElementById('radar-p-league-b');
+  if (selA) selA.value = lgA;
+  if (selB) selB.value = lgB;
+  await Promise.all([populatePlayerRadarDropdown('A', idxA), populatePlayerRadarDropdown('B', idxB)]);
+  await triggerPlayerRadarClash();
+};
+
+function buildPlayerRadarSvgChart(pa, pb) {
+  const axes = [
+    { key: 'scoring', label: 'التهديف' },
+    { key: 'playmaking', label: 'الصناعة' },
+    { key: 'impact', label: 'المساهمات' },
+    { key: 'efficiency', label: 'الفاعلية' },
+    { key: 'consistency', label: 'الاستمرارية' },
+    { key: 'clutch', label: 'التأثير' }
+  ];
+  const cx = 220, cy = 170, maxR = 104;
+  const getPt = (idx, ratio) => {
+    const angle = (Math.PI * 2 * idx) / axes.length - Math.PI / 2;
+    return { x: (cx + maxR * ratio * Math.cos(angle)).toFixed(1), y: (cy + maxR * ratio * Math.sin(angle)).toFixed(1) };
+  };
+  const grid = [0.25, 0.5, 0.75, 1.0].map(lvl =>
+    `<polygon points="${axes.map((_, i) => { const p = getPt(i, lvl); return `${p.x},${p.y}`; }).join(' ')}" fill="none" stroke="#1e2d4a" stroke-width="1" stroke-dasharray="${lvl === 1 ? 'none' : '3,3'}" />`
+  ).join('');
+  const labels = axes.map((ax, i) => {
+    const ep = getPt(i, 1.0), lp = getPt(i, 1.28);
+    return `
+      <line x1="${cx}" y1="${cy}" x2="${ep.x}" y2="${ep.y}" stroke="#1e2d4a" stroke-width="1" />
+      <text x="${lp.x}" y="${lp.y}" fill="#e2e8f0" font-size="13" font-weight="800" text-anchor="middle" dominant-baseline="middle">${ax.label}</text>
+      <text x="${lp.x}" y="${parseFloat(lp.y) + 15}" fill="#8292b0" font-size="10.5" font-weight="700" text-anchor="middle">${pa.radar[ax.key]} - ${pb.radar[ax.key]}</text>
+    `;
+  }).join('');
+  const poly = (rObj, fill, stroke) => {
+    const pts = axes.map((ax, i) => { const p = getPt(i, Math.max(0.15, Math.min(1, (rObj[ax.key] || 50) / 100))); return `${p.x},${p.y}`; }).join(' ');
+    const dots = axes.map((ax, i) => { const p = getPt(i, Math.max(0.15, Math.min(1, (rObj[ax.key] || 50) / 100))); return `<circle cx="${p.x}" cy="${p.y}" r="4.5" fill="${stroke}" stroke="#080c15" stroke-width="1.5" />`; }).join('');
+    return `<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="2.5" />${dots}`;
+  };
+  return `<svg viewBox="0 0 440 345" class="radar-svg-chart">${grid}${labels}${poly(pa.radar, 'rgba(0, 230, 118, 0.24)', '#00e676')}${poly(pb.radar, 'rgba(0, 210, 255, 0.24)', '#00d2ff')}</svg>`;
+}
+
+window.triggerPlayerRadarClash = async function() {
+  const output = document.getElementById('radar-player-output');
+  const selLgA = document.getElementById('radar-p-league-a');
+  const selPA = document.getElementById('radar-p-select-a');
+  const selLgB = document.getElementById('radar-p-league-b');
+  const selPB = document.getElementById('radar-p-select-b');
+  if (!output || !selLgA || !selPA || !selLgB || !selPB) return;
+
+  window._radarPlayerState.leagueA = selLgA.value;
+  window._radarPlayerState.playerA = selPA.value;
+  window._radarPlayerState.leagueB = selLgB.value;
+  window._radarPlayerState.playerB = selPB.value;
+
+  output.innerHTML = '<div class="loading-state">⚙️ جاري مقارنة النجمين وبناء الرادار السداسي...</div>';
+
+  try {
+    const res = await fetch('/api/radar_player_clash', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        league_a: window._radarPlayerState.leagueA,
+        player_a_key: window._radarPlayerState.playerA,
+        league_b: window._radarPlayerState.leagueB,
+        player_b_key: window._radarPlayerState.playerB
+      })
+    });
+    const data = await res.json();
+    if (!data || data.status !== 'success') {
+      output.innerHTML = `<div class="loading-state" style="color:var(--accent-red);">${escapeHtml((data && data.message) || 'تعذر إجراء المقارنة')}</div>`;
+      return;
+    }
+
+    const a = data.player_a;
+    const b = data.player_b;
+    const svgChart = buildPlayerRadarSvgChart(a, b);
+
+    const bars = [
+      { lbl: '⚽ الأهداف المسجلة', va: a.goals, vb: b.goals },
+      { lbl: '🎯 التمريرات الحاسمة (Assists)', va: a.assists, vb: b.assists },
+      { lbl: '🔥 إجمالي المساهمات (G+A)', va: a.ga, vb: b.ga },
+      { lbl: '⚡ الحس التهديفي (0-99)', va: a.radar.scoring, vb: b.radar.scoring },
+      { lbl: '🪄 صناعة اللعب (0-99)', va: a.radar.playmaking, vb: b.radar.playmaking },
+      { lbl: '📈 الفاعلية لكل مباراة (0-99)', va: a.radar.efficiency, vb: b.radar.efficiency }
+    ].map(m => {
+      const tot = Math.max(1, (Number(m.va) || 0) + (Number(m.vb) || 0));
+      const pA = Math.round(((Number(m.va) || 0) / tot) * 100);
+      return `
+        <div style="margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between; font-size:0.8rem; font-weight:800; margin-bottom:4px;">
+            <span style="color:${m.va >= m.vb ? 'var(--accent-green)' : 'var(--text-secondary)'};">${escapeHtml(m.va)}</span>
+            <span style="color:var(--muted);">${m.lbl}</span>
+            <span style="color:${m.vb >= m.va ? 'var(--accent-cyan)' : 'var(--text-secondary)'};">${escapeHtml(m.vb)}</span>
+          </div>
+          <div style="display:flex; height:7px; border-radius:4px; overflow:hidden; background:var(--surface-inset);">
+            <div style="width:${pA}%; background:var(--accent-green);"></div>
+            <div style="width:${100 - pA}%; background:var(--accent-cyan);"></div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    output.innerHTML = `
+      <div class="radar-matchup-banner">
+        <div class="radar-club-box">
+          <img src="${escapeHtml(a.headshot)}" alt="${escapeHtml(a.name)}" class="dp-pvp-avatar" style="border-color:var(--accent-green);" onerror="this.onerror=null; this.src=window.DEFAULT_CLUB_CREST;">
+          <div class="radar-club-name" style="color:var(--accent-green);">${escapeHtml(a.name)}</div>
+          <div class="radar-club-sub">${escapeHtml(a.team)} • ${escapeHtml(a.position || '')}${a.age && a.age !== '-' ? ` • ${escapeHtml(a.age)} سنة` : ''}</div>
+          <div class="radar-overall-pill" style="border-color:var(--accent-green); color:var(--accent-green);">Overall: ${escapeHtml(a.overall)}</div>
+        </div>
+
+        <div class="radar-sim-center">
+          <div style="font-size:0.74rem; color:var(--muted); margin-bottom:5px;">المساهمات التهديفية (G + A)</div>
+          <div class="radar-predicted-score">${escapeHtml(a.ga)} - ${escapeHtml(b.ga)}</div>
+          <div style="font-size:0.78rem; color:var(--accent-gold-bright); font-weight:800; margin-top:6px;">
+            ⚽ ${escapeHtml(a.goals)} ضد ${escapeHtml(b.goals)} &nbsp;|&nbsp; 🎯 ${escapeHtml(a.assists)} ضد ${escapeHtml(b.assists)}
+          </div>
+        </div>
+
+        <div class="radar-club-box">
+          <img src="${escapeHtml(b.headshot)}" alt="${escapeHtml(b.name)}" class="dp-pvp-avatar" style="border-color:var(--accent-cyan);" onerror="this.onerror=null; this.src=window.DEFAULT_CLUB_CREST;">
+          <div class="radar-club-name" style="color:var(--accent-cyan);">${escapeHtml(b.name)}</div>
+          <div class="radar-club-sub">${escapeHtml(b.team)} • ${escapeHtml(b.position || '')}${b.age && b.age !== '-' ? ` • ${escapeHtml(b.age)} سنة` : ''}</div>
+          <div class="radar-overall-pill" style="border-color:var(--accent-cyan); color:var(--accent-cyan);">Overall: ${escapeHtml(b.overall)}</div>
+        </div>
+      </div>
+
+      <div class="radar-main-split">
+        <div class="data-card" style="margin:0; text-align:center; display:flex; flex-direction:column; align-items:center; justify-content:center;">
+          <h4 style="font-size:0.95rem; color:var(--text); margin-bottom:6px;">🕸️ رادار مقارنة النجمين (PvP Radar)</h4>
+          <div style="display:flex; gap:16px; font-size:0.8rem; font-weight:800; margin-bottom:4px;">
+            <span style="color:var(--accent-green);">🟢 ${escapeHtml(a.name)}</span>
+            <span style="color:var(--accent-cyan);">🔵 ${escapeHtml(b.name)}</span>
+          </div>
+          ${svgChart}
+        </div>
+
+        <div class="data-card" style="margin:0; display:flex; flex-direction:column; justify-content:space-between;">
+          <div>
+            <h4 style="font-size:0.95rem; color:var(--accent-gold-bright); margin-bottom:14px;">📊 المقارنة الإحصائية المباشرة</h4>
+            ${bars}
+          </div>
+
+          <div style="background:var(--surface-inset); border:1px solid var(--card-border); border-right:3.5px solid var(--accent-gold); padding:12px; border-radius:10px; margin-top:12px; font-size:0.83rem; line-height:1.6; color:var(--text-secondary);">
+            <div style="font-weight:800; color:var(--accent-gold-bright); margin-bottom:4px;">الخلاصة الإحصائية بين النجمين</div>
+            <div>${escapeHtml(data.verdict || '').replace(/\*\*(.*?)\*\*/g, '<strong style="color:var(--text);">$1</strong>')}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  } catch (e) {
+    output.innerHTML = '<div class="loading-state" style="color:var(--accent-red);">تعذر الاتصال بمحرك مقارنة اللاعبين حالياً.</div>';
+  }
+};
 
 async function populateTeamDropdown(side) {
   const isA = side === 'A';
@@ -2945,55 +3577,55 @@ async function triggerRadarClash() {
       `;
     }).join('');
 
-    output.innerHTML = `
+  output.innerHTML = `
       <div class="radar-matchup-banner">
         <div class="radar-club-box">
           <img src="${escapeHtml(a.crest)}" alt="${escapeHtml(a.short)}" onerror="this.onerror=null; this.src=window.DEFAULT_CLUB_CREST;">
-          <div class="radar-club-name" style="color:var(--accent-green);">${a.short}</div>
-          <div class="radar-club-sub dp-inline-league-tag" style="justify-content:center;">${typeof renderLeagueLogoHtml === 'function' ? renderLeagueLogoHtml(window._radarState.leagueA, a.league_flag, 'size-xs') : a.league_flag} <span>${escapeHtml(a.league_name)} • #${a.rank}</span></div>
-          <div class="radar-overall-pill" style="border-color:var(--accent-green); color:var(--accent-green);">Overall: ${a.overall}</div>
+          <div class="radar-club-name" style="color:var(--accent-green);">${escapeHtml(a.short)}</div>
+          <div class="radar-club-sub dp-inline-league-tag" style="justify-content:center;">${typeof renderLeagueLogoHtml === 'function' ? renderLeagueLogoHtml(window._radarState.leagueA, a.league_flag, 'size-xs') : escapeHtml(a.league_flag)} <span>${escapeHtml(a.league_name)} • #${escapeHtml(a.rank)}</span></div>
+          <div class="radar-overall-pill" style="border-color:var(--accent-green); color:var(--accent-green);">Overall: ${escapeHtml(a.overall)}</div>
         </div>
 
         <div class="radar-sim-center">
           <div style="font-size:0.76rem; color:var(--muted); margin-bottom:4px;">النتيجة المتوقعة إحصائياً</div>
-          <div class="radar-predicted-score">${sim.predicted_score}</div>
+          <div class="radar-predicted-score">${escapeHtml(sim.predicted_score)}</div>
           <div style="font-size:0.78rem; color:var(--accent-gold); font-weight:800; margin-top:4px;">
-            xG: ${sim.xg_a} - ${sim.xg_b} (ثقة ${sim.score_prob}%)
+            xG: ${escapeHtml(sim.xg_a)} - ${escapeHtml(sim.xg_b)} (ثقة ${escapeHtml(sim.score_prob)}%)
           </div>
-          <div style="display:flex; gap:10px; justify-content:center; margin-top:8px; font-size:0.74rem; color:#cbd5e1;">
-            <span>Over 2.5: <strong style="color:var(--accent-green);">${sim.markets.over_25}%</strong></span>
+          <div style="display:flex; gap:10px; justify-content:center; margin-top:8px; font-size:0.74rem; color:var(--text-secondary);">
+            <span>Over 2.5: <strong style="color:var(--accent-green);">${escapeHtml(sim.markets.over_25)}%</strong></span>
             <span>•</span>
-            <span>BTTS: <strong style="color:var(--accent-cyan);">${sim.markets.btts_yes}%</strong></span>
+            <span>BTTS: <strong style="color:var(--accent-cyan);">${escapeHtml(sim.markets.btts_yes)}%</strong></span>
           </div>
         </div>
 
         <div class="radar-club-box">
-         <img src="${escapeHtml(b.crest)}" alt="${escapeHtml(b.short)}" onerror="this.onerror=null; this.src=window.DEFAULT_CLUB_CREST;">
-          <div class="radar-club-name" style="color:var(--accent-cyan);">${b.short}</div>
-          <div class="radar-club-sub dp-inline-league-tag" style="justify-content:center;">${typeof renderLeagueLogoHtml === 'function' ? renderLeagueLogoHtml(window._radarState.leagueB, b.league_flag, 'size-xs') : b.league_flag} <span>${escapeHtml(b.league_name)} • #${b.rank}</span></div>
-          <div class="radar-overall-pill" style="border-color:var(--accent-cyan); color:var(--accent-cyan);">Overall: ${b.overall}</div>
+          <img src="${escapeHtml(b.crest)}" alt="${escapeHtml(b.short)}" onerror="this.onerror=null; this.src=window.DEFAULT_CLUB_CREST;">
+          <div class="radar-club-name" style="color:var(--accent-cyan);">${escapeHtml(b.short)}</div>
+          <div class="radar-club-sub dp-inline-league-tag" style="justify-content:center;">${typeof renderLeagueLogoHtml === 'function' ? renderLeagueLogoHtml(window._radarState.leagueB, b.league_flag, 'size-xs') : escapeHtml(b.league_flag)} <span>${escapeHtml(b.league_name)} • #${escapeHtml(b.rank)}</span></div>
+          <div class="radar-overall-pill" style="border-color:var(--accent-cyan); color:var(--accent-cyan);">Overall: ${escapeHtml(b.overall)}</div>
         </div>
       </div>
 
       <div style="background:var(--surface-inset); padding:12px 16px; border-radius:12px; border:1px solid var(--card-border); margin-bottom:18px;">
         <div class="prob-bar" style="height:12px;">
-          <div class="prob-home" style="width:${sim.prob_a}%; background:var(--accent-green);"></div>
-          <div class="prob-draw" style="width:${sim.prob_draw}%; background:var(--accent-gold);"></div>
-          <div class="prob-away" style="width:${sim.prob_b}%; background:var(--accent-cyan);"></div>
+          <div class="prob-home" style="width:${Number(sim.prob_a) || 0}%; background:var(--accent-green);"></div>
+          <div class="prob-draw" style="width:${Number(sim.prob_draw) || 0}%; background:var(--accent-gold);"></div>
+          <div class="prob-away" style="width:${Number(sim.prob_b) || 0}%; background:var(--accent-cyan);"></div>
         </div>
         <div class="prob-labels" style="margin-bottom:0; font-size:0.82rem;">
-          <span style="color:var(--accent-green);">فوز ${a.short}: <strong>${sim.prob_a}%</strong></span>
-          <span style="color:var(--accent-gold);">التعادل: <strong>${sim.prob_draw}%</strong></span>
-          <span style="color:var(--accent-cyan);">فوز ${b.short}: <strong>${sim.prob_b}%</strong></span>
+          <span style="color:var(--accent-green);">فوز ${escapeHtml(a.short)}: <strong>${escapeHtml(sim.prob_a)}%</strong></span>
+          <span style="color:var(--accent-gold);">التعادل: <strong>${escapeHtml(sim.prob_draw)}%</strong></span>
+          <span style="color:var(--accent-cyan);">فوز ${escapeHtml(b.short)}: <strong>${escapeHtml(sim.prob_b)}%</strong></span>
         </div>
       </div>
 
       <div class="radar-main-split">
         <div class="data-card" style="margin:0; text-align:center; display:flex; flex-direction:column; align-items:center; justify-content:center;">
-          <h4 style="font-size:0.95rem; color:var(--text); margin-bottom:6px;">🕸️البصمة التكتيكية السداسية (DeepPitch Radar)</h4>
+          <h4 style="font-size:0.95rem; color:var(--text); margin-bottom:6px;">🕸️ البصمة التكتيكية السداسية (DeepPitch Radar)</h4>
           <div style="display:flex; gap:16px; font-size:0.8rem; font-weight:800; margin-bottom:4px;">
-            <span style="color:var(--accent-green);">🟢 ${a.short}</span>
-            <span style="color:var(--accent-cyan);">🔵 ${b.short}</span>
+            <span style="color:var(--accent-green);">🟢 ${escapeHtml(a.short)}</span>
+            <span style="color:var(--accent-cyan);">🔵 ${escapeHtml(b.short)}</span>
           </div>
           ${svgChart}
         </div>
@@ -3010,7 +3642,7 @@ async function triggerRadarClash() {
           </div>
         </div>
       </div>
-    `;
+    `;  
   } catch (err) {
     output.innerHTML = '<div class="loading-state" style="color:var(--accent-red);">حدث خطأ أثناء الاتصال بمحرك المقارنة الرادارية.</div>';
   }
@@ -3160,8 +3792,7 @@ function switchMomentumSubTab(prefix, mode) {
 function renderMomentumWidgetHtml(prefix, data) {
   const waveSvg = buildMomentumWaveSvg(data.points, data.markers, data.home_team, data.away_team, data.is_projected);
   const shotSvg = buildShotMapPitchSvg(data.shots_map, data.home_team, data.away_team);
-  const badgeText = 'تقدير خوارزمي مبني على إحصائيات اللقاء';
-
+  const badgeText = data.is_real_timeline ? 'زخم فعلي من أحداث اللقاء ⚡' : 'تقدير خوارزمي مبني على إحصائيات اللقاء';
   return `
     <div class="momentum-studio-box">
       <div class="momentum-box-header">
@@ -4006,16 +4637,16 @@ function renderLicenseBannerHtml() {
         </div>
         <div style="flex:1; min-width:0;">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-            <span style="font-size:0.86rem; font-weight:900; color:${lvlObj.color}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${lvlObj.title}</span>
+            <span style="font-size:0.86rem; font-weight:900; color:var(--accent-gold-bright); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${lvlObj.title}</span>
             <button class="quiz-sound-pill ${!st.soundEnabled ? 'muted' : ''}" onclick="window._quizState.soundEnabled=!window._quizState.soundEnabled; refreshLiveLicenseBannerUI();">
               ${st.soundEnabled ? '🔊 الصوت' : '🔇 صامت'}
             </button>
           </div>
           <div class="xp-bar-container" style="height:6px; margin-top:4px;">
-            <div class="xp-bar-fill" style="width:${lvlObj.progressPct}%; background:linear-gradient(90deg, ${lvlObj.color}, #00e676);"></div>
+            <div class="xp-bar-fill" style="width:${lvlObj.progressPct}%; background:linear-gradient(90deg, var(--accent-cyan), var(--accent-green));"></div>
           </div>
-          <div style="display:flex; justify-content:space-between; font-size:0.66rem; color:#94a3b8; margin-top:3px;">
-            <span>تقدم المستوى ${Math.min(500, lvlObj.level + 1)}: <strong style="color:#fff;">${lvlObj.curLevelPts}/${lvlObj.reqForNext}</strong></span>
+          <div style="display:flex; justify-content:space-between; font-size:0.66rem; color:var(--muted); margin-top:3px;">
+            <span>تقدم المستوى ${Math.min(500, lvlObj.level + 1)}: <strong style="color:var(--text);">${lvlObj.curLevelPts}/${lvlObj.reqForNext}</strong></span>
             <span style="color:var(--accent-cyan); font-weight:800;">باقي ${lvlObj.remainingPts} نقطة ⚡</span>
           </div>
         </div>
@@ -5037,11 +5668,11 @@ function renderQuizPostMatchSummary() {
     const won = st.score > st.botScore;
     const draw = st.score === st.botScore;
     botBannerHtml = `
-      <div style="background:#081224; border:1px solid ${won ? 'var(--accent-green)' : (draw ? 'var(--accent-gold)' : 'var(--accent-red)')}; border-radius:14px; padding:12px; margin-bottom:14px;">
-        <div style="font-weight:900; color:${won ? 'var(--accent-green)' : (draw ? 'var(--accent-gold)' : 'var(--accent-red)')};">
+      <div style="background:var(--surface-inset); border:1px solid ${won ? 'var(--accent-green)' : (draw ? 'var(--accent-gold)' : 'var(--accent-red)')}; border-radius:14px; padding:12px; margin-bottom:14px;">
+        <div style="font-weight:900; color:${won ? 'var(--accent-green)' : (draw ? 'var(--accent-gold-bright)' : 'var(--accent-red)')};">
           ${won ? '🏆 تفوقت على البوت الذكي!' : (draw ? '🤝 تعادل مثير مع البوت!' : '🤖 تفوق البوت الذكي في هذه الجولة!')}
         </div>
-        <div style="font-size:0.82rem; color:#fff; margin-top:4px;">أنت: ${st.score} ⭐ — البوت: ${st.botScore} ⭐</div>
+        <div style="font-size:0.82rem; color:var(--text); margin-top:4px;">أنت: ${st.score} ⭐ — البوت: ${st.botScore} ⭐</div>
       </div>
     `;
   }
@@ -5053,12 +5684,12 @@ function renderQuizPostMatchSummary() {
         <div class="quiz-review-list">
           ${st.historyLog.map((item, idx) => `
             <div class="quiz-review-item ${item.isCorrect ? '' : 'rev-wrong'}">
-              <div style="font-weight:800; color:#fff; margin-bottom:3px;">${idx + 1}. ${escapeHtml(item.question)}</div>
+              <div style="font-weight:800; color:var(--text); margin-bottom:3px;">${idx + 1}. ${escapeHtml(item.question)}</div>
               <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:0.73rem;">
                 <span style="color:${item.isCorrect ? 'var(--accent-green)' : 'var(--accent-red)'}; font-weight:800;">
                   ${item.isCorrect ? '✅' : '❌'} إجابتك: ${escapeHtml(item.userAnswer)}
                 </span>
-                ${!item.isCorrect ? `<span style="color:var(--accent-gold); font-weight:800;">الصحيح: ${escapeHtml(item.correctAnswer)}</span>` : ''}
+                ${!item.isCorrect ? `<span style="color:var(--accent-gold-bright); font-weight:800;">الصحيح: ${escapeHtml(item.correctAnswer)}</span>` : ''}
               </div>
             </div>
           `).join('')}
@@ -5087,16 +5718,16 @@ function renderQuizPostMatchSummary() {
           <div class="pm-kpi-lbl">أطول سلسلة</div>
         </div>
         <div class="pm-kpi-card" style="border-top-color:var(--accent-gold);">
-          <div class="pm-kpi-val" style="color:var(--accent-gold);">⚡ ${st.speedBonusCount}</div>
+          <div class="pm-kpi-val" style="color:var(--accent-gold-bright);">⚡ ${st.speedBonusCount}</div>
           <div class="pm-kpi-lbl">بونص السرعة</div>
         </div>
       </div>
 
       ${reviewHtml}
 
-      <div style="background:#060a14; border:1px dashed var(--accent-gold); border-radius:12px; padding:10px 14px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center;">
-        <span style="font-size:0.78rem; color:var(--accent-gold); font-weight:900;">🔗 كود تحدي الصديق: ${escapeHtml(st.challengeSeed)}</span>
-        <button type="button" class="dock-lifeline-btn" onclick="window.copyChallengeCodeToClipboard('${escapeHtml(st.challengeSeed)}')" style="border-color:var(--accent-gold); color:var(--accent-gold);">📋 نسخ</button>
+      <div style="background:var(--surface-inset); border:1px dashed var(--accent-gold); border-radius:12px; padding:10px 14px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:0.78rem; color:var(--accent-gold-bright); font-weight:900;">🔗 كود تحدي الصديق: ${escapeHtml(st.challengeSeed)}</span>
+        <button type="button" class="dock-lifeline-btn" onclick="window.copyChallengeCodeToClipboard('${escapeHtml(st.challengeSeed)}')" style="border-color:var(--accent-gold); color:var(--accent-gold-bright);">📋 نسخ</button>
       </div>
 
       <div style="display:flex; justify-content:center; gap:10px;">
@@ -5130,27 +5761,29 @@ function renderQuizPostMatchSummary() {
     } catch (e) {}
   }
 
+  function normalizeFavName(str) {
+    return String(str || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^ال/, '')
+      .replace(/\b(fc|cf|sc|ac|as|afc)\b/g, '')
+      .replace(/[^a-z0-9\u0600-\u06FF]/g, '');
+  }
+
   function isClubFavorite(clubName) {
     if (!clubName) return false;
-    const clean = clubName.trim().toLowerCase();
-    return getFavoriteClubs().some(c => c.toLowerCase() === clean);
+    const normTarget = normalizeFavName(clubName);
+    if (normTarget.length < 2) return false;
+    return getFavoriteClubs().some(c => {
+      const nc = normalizeFavName(c);
+      return nc === normTarget || (nc.length >= 4 && normTarget.length >= 4 && (nc.includes(normTarget) || normTarget.includes(nc)));
+    });
   }
 
   function showMobileToast(msg) {
-    const old = document.getElementById('dp-mobile-toast');
-    if (old) old.remove();
-    const toast = document.createElement('div');
-    toast.id = 'dp-mobile-toast';
-    toast.style.cssText = `
-      position: fixed; top: 66px; left: 50%; transform: translateX(-50%);
-      background: rgba(13, 22, 40, 0.96); border: 1.5px solid #ffd600;
-      color: #fff; padding: 9px 18px; border-radius: 99px; font-size: 0.8rem;
-      font-weight: 800; z-index: 3000; box-shadow: 0 8px 24px rgba(0,0,0,0.6);
-      white-space: nowrap; max-width: 92vw; overflow: hidden; text-overflow: ellipsis; direction: rtl;
-    `;
-    toast.textContent = msg;
-    document.body.appendChild(toast);
-    setTimeout(() => { if (toast.parentNode) toast.remove(); }, 2500);
+    if (typeof window.showAppToast === 'function') {
+      window.showAppToast(msg);
+    }
   }
 
   window.toggleFavoriteClub = function(clubName, event) {
@@ -5439,9 +6072,44 @@ function registerPWAEngine() {
     window.addEventListener('online', () => showNetBanner(true));
   }
 
+  function initMobileModalBackSupport() {
+    const overlays = Array.from(document.querySelectorAll('.modal-overlay'));
+    if (!overlays.length || typeof MutationObserver === 'undefined') return;
+
+    const obs = new MutationObserver((mutations) => {
+      for (const mut of mutations) {
+        const el = mut.target;
+        if (el && el.style && el.style.display === 'flex') {
+          if (!history.state || !history.state.dpModal) {
+            try { history.pushState({ dpModal: true, section: window.activeSection }, '', window.location.href); } catch (e) {}
+          }
+          break;
+        }
+      }
+    });
+
+    overlays.forEach((ov) => obs.observe(ov, { attributes: true, attributeFilter: ['style'] }));
+
+    window.addEventListener('popstate', () => {
+      let closedAny = false;
+      overlays.forEach((ov) => {
+        if (ov.style.display === 'flex') {
+          closedAny = true;
+          if (ov.id && typeof window.closeModal === 'function') window.closeModal(ov.id);
+          else ov.style.display = 'none';
+        }
+      });
+      if (closedAny) {
+        document.body.style.overflow = '';
+        document.documentElement.style.overflow = '';
+      }
+    });
+  }
+
   registerPWAEngine();
   initMobileBottomSheetGestures();
   initNetworkStatusWatcher();
+  initMobileModalBackSupport();
 
   if (document.readyState === 'loading') {
     window.addEventListener('DOMContentLoaded', buildMobileBottomNav);

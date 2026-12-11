@@ -267,19 +267,19 @@ async function loadAiPunditStudio(requestedPhase) {
         '</div>';
     }
 
-    var askStudioHtml =
+   var askStudioHtml =
       '<div class="dp-studio-ask">' +
         '<div style="font-size:0.82rem; font-weight:800; color:var(--text);">وجّه سؤالاً لأحد محللي الاستوديو:</div>' +
-        '<div class="dp-studio-ask-row">' +
+        '<form class="dp-studio-ask-row" onsubmit="event.preventDefault(); submitStudioPunditQuestion();">' +
           '<select id="studio-ask-pundit-sel" class="dp-studio-select">' +
             '<option value="tactician">د. طارق التكتيكي</option>' +
             '<option value="data_analyst">م. سامر الرقمي (xG)</option>' +
             '<option value="momentum_star">كابتن رياض الحسم</option>' +
             '<option value="moderator_ref">المستشار جمال التحكيمي</option>' +
           '</select>' +
-          '<input type="text" id="studio-ask-input" class="dp-studio-input" placeholder="اكتب سؤالك عن اللقاء...">' +
-          '<button type="button" id="studio-ask-btn" class="ai-btn" onclick="submitStudioPunditQuestion()">إرسال</button>' +
-        '</div>' +
+          '<input type="text" id="studio-ask-input" class="dp-studio-input" placeholder="اكتب سؤالك عن اللقاء..." autocomplete="off">' +
+          '<button type="submit" id="studio-ask-btn" class="ai-btn">إرسال</button>' +
+        '</form>' +
         '<div id="studio-ask-reply-box" class="dp-studio-reply"></div>' +
       '</div>';
 
@@ -352,274 +352,9 @@ window.submitStudioPunditQuestion = async function() {
 // =========================================================
 // 3. محرك التشكيلات الرسمية وتقييمات الأداء الحقيقية
 // =========================================================
-function computeRealStatRatingJS(athId, pName, posAbbr, statsList, isStarter, subbedIn, isHomeTeam, ctx) {
-  if (!ctx.isLiveOrPost) return { rating: null, hasGoal: false };
-  if (!isStarter && !subbedIn) return { rating: null, hasGoal: false };
 
-  var pStats = {};
-  if (Array.isArray(statsList)) {
-    statsList.forEach(function(st) {
-      if (st && st.name) {
-        var v = (st.value !== undefined && st.value !== null) ? st.value : st.displayValue;
-        var num = parseFloat(String(v || '0').replace('%', '').trim());
-        pStats[st.name.toLowerCase()] = isNaN(num) ? 0 : num;
-      }
-    });
-  }
 
-  var goals = Math.round(pStats['totalgoals'] || pStats['goals'] || 0) || ctx.goalCounts[athId] || ctx.goalCounts[pName] || 0;
-  var assists = Math.round(pStats['goalassists'] || pStats['assists'] || 0) || ctx.assistCounts[athId] || ctx.assistCounts[pName] || 0;
-  var shots = Math.round(pStats['totalshots'] || pStats['shots'] || 0);
-  var sot = Math.round(pStats['shotsontarget'] || pStats['shotsongoal'] || 0);
-  var saves = Math.round(pStats['saves'] || 0);
-  var foulsCom = Math.round(pStats['foulscommitted'] || 0);
-  var foulsSuf = Math.round(pStats['foulssuffered'] || 0);
-  var offsides = Math.round(pStats['offsides'] || 0);
-
-  var yc = Math.round(pStats['yellowcards'] || 0) || ((ctx.ycSet[athId] || ctx.ycSet[pName]) ? 1 : 0);
-  var rc = Math.round(pStats['redcards'] || 0) || ((ctx.rcSet[athId] || ctx.rcSet[pName]) ? 1 : 0);
-
-  var teamG = isHomeTeam ? ctx.hScore : ctx.aScore;
-  var oppG = isHomeTeam ? ctx.aScore : ctx.hScore;
-
-  var rating = 6.5;
-  if (teamG > oppG) rating += 0.2 + Math.min(0.3, (teamG - oppG) * 0.1);
-  else if (teamG < oppG) rating -= 0.15;
-
-  var isGk = posAbbr.indexOf('G') === 0;
-  var isDef = posAbbr.indexOf('D') === 0 || ['CB', 'CD', 'LB', 'RB', 'LWB', 'RWB', 'CD-L', 'CD-R'].indexOf(posAbbr) !== -1;
-
-  if (oppG === 0) {
-    if (isGk) rating += 0.5;
-    else if (isDef) rating += 0.4;
-    else rating += 0.1;
-  } else if (oppG >= 2 && (isGk || isDef)) {
-    rating -= Math.min(0.8, (oppG - 1) * 0.2);
-  }
-
-  rating += (goals * 1.15) + (assists * 0.75) + (sot * 0.25) + (Math.max(0, shots - sot) * 0.08) + (saves * 0.25) + Math.min(0.3, foulsSuf * 0.1);
-  rating -= Math.max(0, (foulsCom - 1) * 0.1) + (offsides * 0.1) + (yc * 0.4) + (rc * 1.6);
-
-  if (!isStarter && subbedIn && goals === 0 && assists === 0) {
-    rating = Math.min(rating, 6.9);
-  }
-
-  var finalRating = Math.round(Math.min(9.9, Math.max(4.2, rating)) * 10) / 10;
-  return { rating: finalRating, hasGoal: goals > 0 };
-}
-
-function parseEspnRosterObjectJS(rObj, fallbackName, isHomeTeam, ctx, calcRatings) {
-  var tInfo = rObj.team || {};
-  var tName = tInfo.shortDisplayName || tInfo.displayName || fallbackName;
-  var form = rObj.formation || '4-3-3';
-  var rawList = rObj.roster || [];
-  var starters = [], subs = [];
-
-  rawList.forEach(function(p) {
-    if (!p || typeof p !== 'object') return;
-    var ath = p.athlete || {};
-    var athId = String(ath.id || p.id || '');
-    var pName = ath.shortName || ath.displayName || p.displayName || '';
-    if (!pName) return;
-
-    var jVal = p.jersey || ath.jersey;
-    var num = (jVal !== undefined && jVal !== null && String(jVal).trim() !== '') ? String(jVal).trim() : '-';
-
-    var posObj = p.position || ath.position || {};
-    var posAbbr = (posObj && posObj.abbreviation) ? String(posObj.abbreviation).toUpperCase() : 'M';
-
-    var formPlace = parseInt(p.formationPlace, 10);
-    if (isNaN(formPlace)) formPlace = 0;
-
-    var isStarter = (p.starter === true) || (formPlace >= 1 && formPlace <= 11);
-    var subbedIn = (p.subbedIn && typeof p.subbedIn === 'object') ? Boolean(p.subbedIn.didSub) : Boolean(p.subbedIn);
-
-    var rRes = calcRatings
-      ? computeRealStatRatingJS(athId, pName, posAbbr, p.stats, isStarter, subbedIn, isHomeTeam, ctx)
-      : { rating: null, hasGoal: false };
-
-    var item = {
-      name: pName,
-      number: num,
-      pos: posAbbr,
-      formation_place: formPlace > 0 ? formPlace : 99,
-      rating: rRes.rating,
-      has_goal: rRes.hasGoal,
-      subbed_in: subbedIn
-    };
-
-    if (isStarter && starters.length < 11) starters.push(item);
-    else subs.push(item);
-  });
-
-  while (starters.length < 11 && subs.length > 0) starters.push(subs.shift());
-  starters.sort(function(a, b) { return (a.formation_place || 99) - (b.formation_place || 99); });
-
-  return { team_name: tName, formation: form, starters: starters, subs: subs.slice(0, 9) };
-}
-
-async function fetchLineupDirectlyFromESPN(m) {
-  var espnCode = ESPN_LEAGUE_MAP[m.league_code] || 'eng.1';
-  var hTeamId = m.home_id || '';
-  var aTeamId = m.away_id || '';
-  var isLiveOrPost = (m.state === 'in' || m.state === 'post' || Boolean(m.is_live));
-
-  var hScore = parseInt(m.home_score, 10); if (isNaN(hScore)) hScore = 0;
-  var aScore = parseInt(m.away_score, 10); if (isNaN(aScore)) aScore = 0;
-
-  var summaryData = null;
-  var urls = [
-    'https://site.api.espn.com/apis/site/v2/sports/soccer/' + espnCode + '/summary?event=' + m.id,
-    'https://site.web.api.espn.com/apis/site/v2/sports/soccer/' + espnCode + '/summary?event=' + m.id,
-    'https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event=' + m.id
-  ];
-
-  for (var i = 0; i < urls.length; i++) {
-    try {
-      var res = await fetch(urls[i]);
-      if (res.ok) {
-        var json = await res.json();
-        if (json && typeof json === 'object') {
-          summaryData = json;
-          if (Array.isArray(json.rosters) && json.rosters.length >= 2 && json.rosters[0].roster && json.rosters[0].roster.length > 0) break;
-        }
-      }
-    } catch (e) {}
-  }
-
-  var goalCounts = {}, assistCounts = {}, ycSet = {}, rcSet = {};
-
-  if (summaryData) {
-    var comp = (summaryData.header && summaryData.header.competitions && summaryData.header.competitions[0]) ||
-               (summaryData.competitions && summaryData.competitions[0]) || null;
-
-    if (comp) {
-      var stState = comp.status && comp.status.type && comp.status.type.state;
-      if (stState === 'in' || stState === 'post') isLiveOrPost = true;
-
-      (comp.competitors || []).forEach(function(c) {
-        var tid = (c.team && c.team.id) || c.id || '';
-        if (c.homeAway === 'home') {
-          if (!hTeamId) hTeamId = String(tid);
-          var hs = parseInt(c.score, 10); if (!isNaN(hs)) hScore = hs;
-        } else if (c.homeAway === 'away') {
-          if (!aTeamId) aTeamId = String(tid);
-          var as = parseInt(c.score, 10); if (!isNaN(as)) aScore = as;
-        }
-      });
-    }
-
-    var rostersArr = summaryData.rosters || [];
-    rostersArr.forEach(function(r) {
-      if (r.homeAway === 'home' && r.team && r.team.id && !hTeamId) hTeamId = String(r.team.id);
-      if (r.homeAway === 'away' && r.team && r.team.id && !aTeamId) aTeamId = String(r.team.id);
-    });
-
-    var allEvents = [];
-    if (comp && Array.isArray(comp.details)) allEvents = allEvents.concat(comp.details);
-    ['details', 'scoringPlays', 'keyEvents'].forEach(function(k) {
-      if (Array.isArray(summaryData[k])) allEvents = allEvents.concat(summaryData[k]);
-    });
-
-    allEvents.forEach(function(ev) {
-      if (!ev || typeof ev !== 'object') return;
-      var tObj = ev.type || {};
-      var tTxt = String(tObj.text || tObj.name || tObj || '').toLowerCase();
-      var inv = ev.athletesInvolved || ev.participants || [];
-
-      if (tTxt.indexOf('yellow') !== -1 && inv[0]) {
-        var athY = inv[0].athlete || inv[0];
-        [athY.id, athY.displayName, athY.shortName].forEach(function(k) { if (k) ycSet[String(k)] = true; });
-      } else if (tTxt.indexOf('red') !== -1 && inv[0]) {
-        var athR = inv[0].athlete || inv[0];
-        [athR.id, athR.displayName, athR.shortName].forEach(function(k) { if (k) rcSet[String(k)] = true; });
-      } else if ((ev.scoringPlay === true || tTxt.indexOf('goal') !== -1) &&
-                 tTxt.indexOf('missed') === -1 && tTxt.indexOf('saved') === -1 && tTxt.indexOf('disallowed') === -1) {
-        if (inv[0]) {
-          var ath0 = inv[0].athlete || inv[0];
-          [ath0.id, ath0.displayName, ath0.shortName].forEach(function(k) { if (k) goalCounts[String(k)] = (goalCounts[String(k)] || 0) + 1; });
-        }
-        if (inv[1]) {
-          var ath1 = inv[1].athlete || inv[1];
-          [ath1.id, ath1.displayName, ath1.shortName].forEach(function(k) { if (k) assistCounts[String(k)] = (assistCounts[String(k)] || 0) + 1; });
-        }
-      }
-    });
-
-    var ctx = { isLiveOrPost: isLiveOrPost, hScore: hScore, aScore: aScore, goalCounts: goalCounts, assistCounts: assistCounts, ycSet: ycSet, rcSet: rcSet };
-
-    if (rostersArr.length >= 2) {
-      var t0Home = rostersArr[0].homeAway === 'home';
-      var hRos = t0Home ? rostersArr[0] : rostersArr[1];
-      var aRos = t0Home ? rostersArr[1] : rostersArr[0];
-
-      var parsedH = parseEspnRosterObjectJS(hRos, m.home_team, true, ctx, isLiveOrPost);
-      var parsedA = parseEspnRosterObjectJS(aRos, m.away_team, false, ctx, isLiveOrPost);
-
-      if (parsedH.starters.length >= 11 && parsedA.starters.length >= 11) {
-        return { has_lineups: true, is_official: true, show_ratings: isLiveOrPost, home: parsedH, away: parsedA };
-      }
-    }
-  }
-
-  async function fetchTeamLastRealLineup(tid, teamName, isHomeTeam) {
-    if (!tid) return null;
-    var schedUrls = [
-      'https://site.api.espn.com/apis/site/v2/sports/soccer/' + espnCode + '/teams/' + tid + '/schedule',
-      'https://site.api.espn.com/apis/site/v2/sports/soccer/all/teams/' + tid + '/schedule'
-    ];
-    var pastEventIds = [];
-    for (var s = 0; s < schedUrls.length; s++) {
-      try {
-        var sRes = await fetch(schedUrls[s]);
-        if (sRes.ok) {
-          var sData = await sRes.json();
-          var evs = (sData && sData.events) || [];
-          var completed = [];
-          evs.forEach(function(ev) {
-            if (!ev || !ev.id || String(ev.id) === String(m.id)) return;
-            var st = ev.competitions && ev.competitions[0] && ev.competitions[0].status && ev.competitions[0].status.type && ev.competitions[0].status.type.state;
-            if (st === 'post') completed.push({ date: ev.date || '', id: String(ev.id) });
-          });
-          completed.sort(function(a, b) { return b.date.localeCompare(a.date); });
-          pastEventIds = completed.slice(0, 3).map(function(x) { return x.id; });
-          if (pastEventIds.length > 0) break;
-        }
-      } catch (e) {}
-    }
-
-    var dummyCtx = { isLiveOrPost: false, hScore: 0, aScore: 0, goalCounts: {}, assistCounts: {}, ycSet: {}, rcSet: {} };
-    for (var p = 0; p < pastEventIds.length; p++) {
-      try {
-        var peRes = await fetch('https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event=' + pastEventIds[p]);
-        if (peRes.ok) {
-          var peData = await peRes.json();
-          var peRosters = (peData && peData.rosters) || [];
-          for (var r = 0; r < peRosters.length; r++) {
-            var rObj = peRosters[r];
-            var rTid = rObj.team && rObj.team.id ? String(rObj.team.id) : '';
-            if (rTid === String(tid) && rObj.roster && rObj.roster.length >= 11) {
-              var parsed = parseEspnRosterObjectJS(rObj, teamName, isHomeTeam, dummyCtx, false);
-              if (parsed.starters.length >= 11) return parsed;
-            }
-          }
-        }
-      } catch (e) {}
-    }
-    return null;
-  }
-
-  var pair = await Promise.all([
-    fetchTeamLastRealLineup(hTeamId, m.home_team, true),
-    fetchTeamLastRealLineup(aTeamId, m.away_team, false)
-  ]);
-
-  if (pair[0] && pair[1]) {
-    return { has_lineups: true, is_official: false, show_ratings: false, home: pair[0], away: pair[1] };
-  }
-  return null;
-}
-
+  
 async function loadMatchLineup(silent) {
   var container = document.getElementById('tm-lineup-content');
   var m = window.activeMatchModalData;
@@ -648,12 +383,7 @@ async function loadMatchLineup(silent) {
     } catch (e) {}
   }
 
-  if (!data || !data.has_lineups) {
-    try {
-      var directData = await fetchLineupDirectlyFromESPN(m);
-      if (directData && directData.has_lineups) data = directData;
-    } catch (e) {}
-  }
+  
 
   if (reqToken !== window._matchModalToken) return;
   if (!data || !data.has_lineups) {
@@ -783,8 +513,63 @@ var headerBanner = showRatings
     switchBar +
     '<div id="dp-lineup-home-wrap" style="' + (defaultMode === 'away' ? 'display:none;' : '') + '">' + renderTeamPitch(data.home, true) + '</div>' +
     '<div id="dp-lineup-away-wrap" style="' + (defaultMode === 'home' ? 'display:none;' : '') + '">' + renderTeamPitch(data.away, false) + '</div>';
-
+var absWrap = document.createElement('div');
+  absWrap.id = 'tm-lineup-absences-box';
+  absWrap.style.marginTop = '12px';
+  container.appendChild(absWrap);
+  loadTodayMatchAbsencesBox(m, absWrap, reqToken);
   if (silent && scrollBody) scrollBody.scrollTop = prevScroll;
+}
+
+function renderAbsencesListHtml(items, emptyText) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return '<div style="font-size:0.76rem; color:var(--accent-green); font-weight:700;">✅ ' + escHtml(emptyText || 'لا توجد غيابات مؤثرة مسجلة') + '</div>';
+  }
+  return items.map(function(p) {
+    var stCol = p.status === 'doubtful' ? 'var(--accent-gold-bright)' : 'var(--accent-red)';
+    return '<div class="dp-abs-item">' +
+      '<div style="min-width:0;">' +
+        '<div style="font-weight:800; font-size:0.79rem; color:var(--text);">' + escHtml(p.name) + '</div>' +
+        '<div style="font-size:0.7rem; color:var(--muted);">' + escHtml(p.reason) + (p.position ? ' • ' + escHtml(p.position) : '') + '</div>' +
+      '</div>' +
+      '<span class="dp-abs-pill" style="color:' + stCol + '; border-color:' + stCol + ';">' + escHtml(p.status_label) + '</span>' +
+    '</div>';
+  }).join('');
+}
+
+async function loadTodayMatchAbsencesBox(m, targetEl, reqToken) {
+  if (!m || !targetEl) return;
+  try {
+    var url = '/api/match_absences/' + encodeURIComponent(m.league_code || 'PL') + '/' + encodeURIComponent(m.id) +
+      '?home_id=' + encodeURIComponent(m.home_id || '') +
+      '&away_id=' + encodeURIComponent(m.away_id || '') +
+      '&home_name=' + encodeURIComponent(m.home_team || '') +
+      '&away_name=' + encodeURIComponent(m.away_team || '');
+    var res = await fetch(url);
+    if (!res.ok || reqToken !== window._matchModalToken) return;
+    var json = await res.json();
+    if (reqToken !== window._matchModalToken) return;
+    var d = json && json.data;
+    if (!d) return;
+
+    targetEl.innerHTML =
+      '<div class="dp-modal-panel">' +
+        '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap;">' +
+          '<strong style="font-size:0.86rem; color:var(--text);">🏥 الإصابات والغيابات الرسمية للقاء</strong>' +
+          '<span class="hub-badge">' + escHtml((d.home_count || 0) + (d.away_count || 0)) + ' حالة مسجلة</span>' +
+        '</div>' +
+        '<div class="dp-absences-grid">' +
+          '<div class="dp-abs-col">' +
+            '<div class="dp-abs-col-hdr" style="color:var(--accent-green);">' + escHtml(m.home_team) + ' (' + escHtml(d.home_count || 0) + ')</div>' +
+            renderAbsencesListHtml(d.home_absences) +
+          '</div>' +
+          '<div class="dp-abs-col">' +
+            '<div class="dp-abs-col-hdr" style="color:var(--accent-cyan);">' + escHtml(m.away_team) + ' (' + escHtml(d.away_count || 0) + ')</div>' +
+            renderAbsencesListHtml(d.away_absences) +
+          '</div>' +
+        '</div>' +
+      '</div>';
+  } catch (e) {}
 }
 
 window.switchLineupTeamView = function(mode) {
@@ -1182,9 +967,7 @@ window.openTodayMatchModal = async function(idx) {
     var fallbackStats = buildFallbackStatsFromMatch(m);
     var isPreMatch = (m.state === 'pre' && !m.is_live);
     togglePreMatchStatsNotice(isPreMatch, localKickoff);
-    if (isPreMatch) {
-      window.switchMatchTab('momentum');
-    } else {
+    if (!isPreMatch) {
       renderStatsIntoModal(m.stats || fallbackStats, fallbackStats);
     }
 
@@ -1305,6 +1088,67 @@ window.openModal = function(idx) {
     safeText('m-h-def', f.home.defense);
     safeText('sb-h-name', f.home.short);
     safeText('sb-a-name', f.away.short);
+    safeText('sb-inj-h-name', f.home.short);
+    safeText('sb-inj-a-name', f.away.short);
+    safeText('sb-inj-h-badge', '(-12%)');
+    safeText('sb-inj-a-badge', '(-12%)');
+    window._sandboxAbsenceImpact = { home: 0.12, away: 0.12, homeReal: 0, awayReal: 0 };
+    var injH = document.getElementById('sb-inj-home');
+    var injA = document.getElementById('sb-inj-away');
+    if (injH) injH.checked = false;
+    if (injA) injA.checked = false;
+    safeText('m-absences-summary', 'جاري سحب قائمة الغيابات...');
+    safeHtml('m-absences-body', '<div style="grid-column:1/-1; text-align:center; color:var(--muted); font-size:0.78rem; padding:10px;">جاري فحص الإصابات الرسمية...</div>');
+
+    if (f.fixture_id) {
+      var lgAbs = (typeof activeLeague !== 'undefined' && activeLeague) ? activeLeague : 'PL';
+      var fidAbs = String(f.fixture_id);
+      fetch(
+        '/api/match_absences/' + encodeURIComponent(lgAbs) + '/' + encodeURIComponent(fidAbs) +
+        '?home_id=' + encodeURIComponent(f.home.id || '') +
+        '&away_id=' + encodeURIComponent(f.away.id || '') +
+        '&home_name=' + encodeURIComponent(f.home.short || '') +
+        '&away_name=' + encodeURIComponent(f.away.short || '')
+      )
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(json) {
+          if (!currentModalFixture || String(currentModalFixture.fixture_id) !== fidAbs) return;
+          var d = json && json.data;
+          if (!d) return;
+          var hImp = Number(d.home_impact) || 0;
+          var aImp = Number(d.away_impact) || 0;
+          window._sandboxAbsenceImpact = {
+            home: hImp > 0 ? hImp : 0.12,
+            away: aImp > 0 ? aImp : 0.12,
+            homeReal: hImp,
+            awayReal: aImp
+          };
+          safeText('sb-inj-h-badge', hImp > 0 ? ('(' + d.home_count + ' غيابات • -' + Math.round(hImp * 100) + '%)') : '(افتراضي -12%)');
+          safeText('sb-inj-a-badge', aImp > 0 ? ('(' + d.away_count + ' غيابات • -' + Math.round(aImp * 100) + '%)') : '(افتراضي -12%)');
+          safeText('m-absences-summary', ((d.home_count || 0) + (d.away_count || 0)) + ' غياب مسجل • قابل للمحاكاة في المختبر');
+          safeHtml(
+            'm-absences-body',
+            '<div class="dp-abs-col">' +
+              '<div class="dp-abs-col-hdr" style="color:var(--accent-green);">' + escHtml(f.home.short) + ' (' + escHtml(d.home_count || 0) + ')</div>' +
+              renderAbsencesListHtml(d.home_absences) +
+            '</div>' +
+            '<div class="dp-abs-col">' +
+              '<div class="dp-abs-col-hdr" style="color:var(--accent-cyan);">' + escHtml(f.away.short) + ' (' + escHtml(d.away_count || 0) + ')</div>' +
+              renderAbsencesListHtml(d.away_absences) +
+            '</div>'
+          );
+          // تفعيل محاكاة الغيابات تلقائياً إذا كانت هناك غيابات رسمية مسجلة
+          var ih = document.getElementById('sb-inj-home');
+          var ia = document.getElementById('sb-inj-away');
+          if (ih) ih.checked = hImp > 0;
+          if (ia) ia.checked = aImp > 0;
+          if (hImp > 0 || aImp > 0) window.recalculateSandbox();
+        })
+        .catch(function() {
+          safeText('m-absences-summary', 'غير متوفر حالياً');
+          safeHtml('m-absences-body', '<div style="grid-column:1/-1; text-align:center; color:var(--muted); font-size:0.78rem;">تعذر جلب قائمة الغيابات، يمكنك اختبار تأثير غياب النجوم يدوياً في المختبر.</div>');
+        });
+    }
 
     // تحديث أشرطة مقارنة الهجوم والدفاع بصرياً
     var sum1 = (Number(f.home.attack) || 1) + (Number(f.away.defense) || 1);
@@ -1332,6 +1176,50 @@ window.openModal = function(idx) {
     window.switchTacticalTab('analysis');
     modal.style.display = 'flex';
     document.body.style.overflow = 'hidden';
+
+    // سحب سجل المواجهات المباشرة الرسمي الحقيقي من السيرفر وتحديث البطاقة فور وصوله
+    if (f.fixture_id) {
+      var lgCodeH2h = (typeof activeLeague !== 'undefined' && activeLeague) ? activeLeague : 'PL';
+      var fidSnapshot = String(f.fixture_id);
+      fetch(
+        '/api/fixture_h2h/' + encodeURIComponent(lgCodeH2h) + '/' + encodeURIComponent(fidSnapshot) +
+        '?home_id=' + encodeURIComponent(f.home.id || '') +
+        '&home_short=' + encodeURIComponent(f.home.short || '') +
+        '&away_short=' + encodeURIComponent(f.away.short || '')
+      )
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(json) {
+          if (!currentModalFixture || String(currentModalFixture.fixture_id) !== fidSnapshot) return;
+          var rh = json && json.h2h;
+          if (!rh || !rh.is_real) return;
+
+          safeText('h2h-lbl-h', 'فوز ' + f.home.short + ': ' + (rh.home_wins || 0));
+          safeText('h2h-lbl-d', 'تعادل: ' + (rh.draws || 0));
+          safeText('h2h-lbl-a', 'فوز ' + f.away.short + ': ' + (rh.away_wins || 0));
+          var totR = (rh.home_wins || 0) + (rh.draws || 0) + (rh.away_wins || 0);
+          if (totR > 0) {
+            safeWidth('h2h-bar-h', Math.round((rh.home_wins / totR) * 100));
+            safeWidth('h2h-bar-d', Math.round((rh.draws / totR) * 100));
+            safeWidth('h2h-bar-a', Math.round((rh.away_wins / totR) * 100));
+          }
+          safeText('h2h-streak-txt', rh.streak_text || '');
+          safeText('h2h-avg-goals', rh.avg_goals ? ('معدل الأهداف الحقيقي: ' + rh.avg_goals) : '');
+
+          var hdrSpan = document.querySelector('#tactical-modal .h2h-header span:first-child');
+          if (hdrSpan) hdrSpan.innerText = 'السجل الرسمي لآخر المواجهات المباشرة (H2H)';
+
+          var chipsBox = document.getElementById('h2h-chips-list');
+          if (chipsBox && Array.isArray(rh.recent_matches)) {
+            chipsBox.innerHTML = rh.recent_matches.map(function(item) {
+              var rc = String(item.res || 'D').toUpperCase();
+              var cls = rc === 'W' ? 'w' : (rc === 'L' ? 'l' : 'd');
+              return '<span class="h2h-chip chip-' + cls + '" style="background:var(--surface-inset); border:1px solid var(--card-border); padding:3px 8px; border-radius:6px; font-size:0.74rem; margin:2px; display:inline-block;">' +
+                escHtml(item.score) + ' (' + escHtml(item.date || '') + ')</span>';
+            }).join('');
+          }
+        })
+        .catch(function() {});
+    }
   } catch (err) {
     console.error("خطأ في فتح نافذة الرادار:", err);
   }
@@ -1371,7 +1259,21 @@ window.recalculateSandbox = function() {
   var awayXg = (f.away.xg || 1.1);
 
   if (redH) { homeXg *= 0.62; awayXg *= 1.18; }
-  if (redA) { awayXg *= 0.62; homeXg *= 1.18; }
+  
+  
+  var injHChecked = document.getElementById('sb-inj-home') ? document.getElementById('sb-inj-home').checked : false;
+  var injAChecked = document.getElementById('sb-inj-away') ? document.getElementById('sb-inj-away').checked : false;
+  var impObj = window._sandboxAbsenceImpact || { home: 0.12, away: 0.12 };
+  if (injHChecked) {
+    var pHInj = Math.min(0.28, Math.max(0.05, Number(impObj.home) || 0.12));
+    homeXg *= (1.0 - pHInj);
+    awayXg *= (1.0 + pHInj * 0.35);
+  }
+  if (injAChecked) {
+    var pAInj = Math.min(0.28, Math.max(0.05, Number(impObj.away) || 0.12));
+    awayXg *= (1.0 - pAInj);
+    homeXg *= (1.0 + pAInj * 0.35);
+  }
 
   homeXg = Math.max(0.25, Math.min(4.2, homeXg));
   awayXg = Math.max(0.25, Math.min(3.8, awayXg));
@@ -1457,9 +1359,13 @@ window.recalculateSandbox = function() {
 window.resetSandbox = function() {
   var redH = document.getElementById('sb-red-home');
   var redA = document.getElementById('sb-red-away');
+  var injH = document.getElementById('sb-inj-home');
+  var injA = document.getElementById('sb-inj-away');
   var boost = document.getElementById('sb-home-boost');
   if (redH) redH.checked = false;
   if (redA) redA.checked = false;
+  if (injH) injH.checked = false;
+  if (injA) injA.checked = false;
   if (boost) boost.value = 1.20;
   window.recalculateSandbox();
 };
@@ -1600,179 +1506,10 @@ window.openAccaModal = async function() {
 // =========================================================
 // 7. محرك مجريات وأحداث المباراة الحية بالدقيقة (ESPN Live Timeline)
 // =========================================================
-async function fetchEventsDirectlyFromESPN(m) {
-  var espnCode = ESPN_LEAGUE_MAP[m.league_code] || 'eng.1';
-  var urls = [
-    'https://site.api.espn.com/apis/site/v2/sports/soccer/' + espnCode + '/summary?event=' + m.id,
-    'https://site.web.api.espn.com/apis/site/v2/sports/soccer/' + espnCode + '/summary?event=' + m.id,
-    'https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event=' + m.id
-  ];
 
-  var summary = null;
-  for (var i = 0; i < urls.length; i++) {
-    try {
-      var r = await fetch(urls[i]);
-      if (r.ok) {
-        var j = await r.json();
-        if (j && (j.keyEvents || j.header || j.commentary || j.rosters)) {
-          summary = j;
-          break;
-        }
-      }
-    } catch (e) {}
-  }
-
-  if (!summary) return [];
-
-  var comp = (summary.header && summary.header.competitions && summary.header.competitions[0]) || {};
-  var hTeamId = m.home_id || '';
-  var aTeamId = m.away_id || '';
-  var hName = m.home_team || 'المضيف';
-  var aName = m.away_team || 'الضيف';
-
-  (comp.competitors || []).forEach(function(c) {
-    var tid = (c.team && c.team.id) || c.id || '';
-    if (c.homeAway === 'home') {
-      if (!hTeamId) hTeamId = String(tid);
-      hName = (c.team && (c.team.shortDisplayName || c.team.displayName)) || hName;
-    } else if (c.homeAway === 'away') {
-      if (!aTeamId) aTeamId = String(tid);
-      aName = (c.team && (c.team.shortDisplayName || c.team.displayName)) || aName;
-    }
-  });
-
-  var eventsList = [];
-  var seen = {};
-
-  function parseEventItem(ev, isComm) {
-    if (!ev || typeof ev !== 'object') return;
-    var playObj = (ev.play && typeof ev.play === 'object') ? ev.play : {};
-    var tObj = ev.type || playObj.type || {};
-    var typeTxt = String(tObj.text || tObj.name || '').toLowerCase();
-    var rawTxt = String(ev.text || ev.shortText || playObj.text || '').trim();
-    var lowTxt = rawTxt.toLowerCase();
-
-    var clkNode = ev.clock || ev.time || playObj.clock || {};
-    var clkStr = (typeof clkNode === 'object' ? (clkNode.displayValue || clkNode.value) : clkNode) || '';
-    clkStr = String(clkStr).replace(/'/g, '').replace(/’/g, '').trim();
-    if (!clkStr && rawTxt) {
-      var mm = rawTxt.match(/(\d+(?:\+\d+)?)\s*['’]/);
-      if (mm) clkStr = mm[1];
-    }
-    var parts = (clkStr || '1').split('+');
-    var baseM = parseInt(parts[0], 10) || 1;
-    if (baseM > 130) baseM = Math.max(1, Math.floor(baseM / 60));
-    var extM = parts.length > 1 ? (parseInt(parts[1], 10) || 0) : 0;
-    var dispClock = extM > 0 ? (baseM + '+' + extM + "'") : (baseM + "'");
-    var sortMin = baseM + (extM * 0.01);
-
-    var tNode = ev.team || playObj.team || {};
-    var tid = String(tNode.id || '');
-    var side = (ev.homeAway === 'away' || (tid && tid === String(aTeamId))) ? 'away' : 'home';
-    if (rawTxt.toLowerCase().indexOf(aName.toLowerCase()) !== -1 && rawTxt.toLowerCase().indexOf(hName.toLowerCase()) === -1) {
-      side = 'away';
-    }
-    var teamName = side === 'home' ? hName : aName;
-
-    var inv = ev.participants || ev.athletesInvolved || playObj.participants || [];
-    var p1 = '', p2 = '';
-    if (inv[0]) {
-      var a0 = inv[0].athlete || inv[0];
-      p1 = a0.displayName || a0.shortName || '';
-    }
-    if (inv[1]) {
-      var a1 = inv[1].athlete || inv[1];
-      p2 = a1.displayName || a1.shortName || '';
-    }
-    if (rawTxt) {
-      var subMatch = rawTxt.match(/([A-Za-zÀ-ÿ'\-\.\s]{3,30}?)\s+replaces\s+([A-Za-zÀ-ÿ'\-\.\s]{3,30})/);
-      if (subMatch) {
-        if (!p1) p1 = subMatch[1].split('.').pop().trim();
-        if (!p2) p2 = subMatch[2].split('.')[0].trim();
-      }
-      if (!p1) {
-        var pm = rawTxt.match(/([A-ZÀ-Ÿ][A-Za-zÀ-ÿ'\-\.]+(?:\s+[A-ZÀ-Ÿa-zà-ÿ'\-\.]+){0,2})\s*\([^)]+\)/);
-        if (pm) p1 = pm[1].trim();
-      }
-      if (!p2 && lowTxt.indexOf('assisted by') !== -1) {
-        var am = rawTxt.match(/[Aa]ssisted by\s+([A-Za-zÀ-ÿ'\-\.\s]{3,28}?)(?:\s+with|\.|,|$)/);
-        if (am) p2 = am[1].trim();
-      }
-    }
-
-    var evCat = null, titleAr = '', detailAr = '';
-
-    if (lowTxt.indexOf('disallowed') !== -1 || lowTxt.indexOf('overturned') !== -1 || lowTxt.indexOf('no goal') !== -1 || typeTxt.indexOf('cancelled') !== -1 || (lowTxt.indexOf('offside') !== -1 && lowTxt.indexOf('goal') !== -1)) {
-      evCat = 'disallowed_goal';
-      var isVar = (lowTxt.indexOf('var') !== -1 || typeTxt.indexOf('var') !== -1 || lowTxt.indexOf('overturned') !== -1);
-      titleAr = '🚫⚽ هدف ملغي (' + (isVar ? 'بقرار VAR' : 'بداعي التسلل') + ')';
-      detailAr = 'إلغاء هدف لـ ' + (p1 || teamName) + (isVar ? ' بعد مراجعة تقنية الفيديو (VAR)' : ' بقرار الحكم بداعي التسلل');
-    } else if (typeTxt.indexOf('penalty - missed') !== -1 || typeTxt.indexOf('penalty - saved') !== -1 || lowTxt.indexOf('penalty missed') !== -1 || lowTxt.indexOf('penalty saved') !== -1) {
-      evCat = 'missed_penalty';
-      var isSaved = (lowTxt.indexOf('saved') !== -1 || typeTxt.indexOf('saved') !== -1);
-      titleAr = '❌ ضربة جزاء ضائعة — ' + (p1 || teamName);
-      detailAr = (p1 || 'اللاعب') + ' أهدر ركلة جزاء (' + (isSaved ? 'تصدى لها الحارس ببراعة' : 'خارج المرمى') + ')';
-    } else if ((ev.scoringPlay === true || typeTxt.indexOf('goal') !== -1 || lowTxt.indexOf('goal!') === 0) && lowTxt.indexOf('missed') === -1 && lowTxt.indexOf('saved') === -1 && lowTxt.indexOf('disallowed') === -1) {
-      evCat = 'goal';
-      var isPen = (ev.penaltyKick || typeTxt.indexOf('penalty') !== -1 || lowTxt.indexOf('penalty') !== -1);
-      var isOg = (ev.ownGoal || typeTxt.indexOf('own goal') !== -1 || lowTxt.indexOf('own goal') !== -1);
-      var tag = isPen ? ' (ركلة جزاء)' : (isOg ? ' (هدف عكسي)' : '');
-      titleAr = '⚽ هدف! — ' + (p1 || teamName) + tag;
-      detailAr = p2 ? ('صناعة الهدف (Assist): ' + p2) : ('هدف لصالح ' + teamName);
-    } else if (lowTxt.indexOf('hits the left post') !== -1 || lowTxt.indexOf('hits the right post') !== -1 || lowTxt.indexOf('hits the bar') !== -1 || lowTxt.indexOf('hits the crossbar') !== -1 || lowTxt.indexOf('hit the post') !== -1 || lowTxt.indexOf('woodwork') !== -1) {
-      evCat = 'woodwork';
-      var barOrPost = lowTxt.indexOf('bar') !== -1 ? 'العارضة' : 'القائم';
-      titleAr = '🥅 تسديدة في ' + barOrPost + '! — ' + (p1 || teamName);
-      detailAr = 'فرصة خطيرة جداً! تسديدة ' + (p1 || teamName) + ' ارتطمت بـ' + barOrPost;
-    } else if (typeTxt.indexOf('subst') !== -1 || lowTxt.indexOf('substitution') !== -1 || lowTxt.indexOf('replaces') !== -1) {
-      evCat = 'sub';
-      titleAr = '🔄 تبديل — ' + teamName;
-      detailAr = 'دخول: ' + (p1 || 'بديل') + ' | خروج: ' + (p2 || 'أساسي');
-    } else if (typeTxt.indexOf('red card') !== -1 || typeTxt.indexOf('second yellow') !== -1 || lowTxt.indexOf('red card') !== -1) {
-      evCat = 'red_card';
-      titleAr = '🟥 بطاقة حمراء (طرد) — ' + (p1 || teamName);
-      detailAr = 'بطاقة حمراء ومغادرة الملعب لـ ' + (p1 || teamName);
-    } else if (typeTxt.indexOf('yellow card') !== -1 || lowTxt.indexOf('yellow card') !== -1) {
-      evCat = 'yellow_card';
-      titleAr = '🟨 بطاقة صفراء — ' + (p1 || teamName);
-      detailAr = 'بطاقة صفراء على ' + (p1 || teamName);
-    } else if (isComm && (lowTxt.indexOf('attempt saved') !== -1 || lowTxt.indexOf('big chance') !== -1 || lowTxt.indexOf('close range') !== -1) && p1) {
-      evCat = 'big_chance';
-      titleAr = '🔥 فرصة خطيرة — ' + p1;
-      detailAr = 'تسديدة خطيرة من ' + p1 + ' تصدى لها الحارس/الدفاع';
-    }
-
-    if (!evCat) return;
-    var key = evCat + '_' + Math.floor(baseM / 2) + '_' + String(p1 || teamName).slice(0, 8).toLowerCase();
-    if (seen[key]) return;
-    seen[key] = true;
-
-    eventsList.push({
-      clock: dispClock,
-      sort_minute: sortMin,
-      type: evCat,
-      side: side,
-      team_name: teamName,
-      player: p1 || teamName,
-      secondary_player: p2,
-      title: titleAr,
-      detail: detailAr
-    });
-  }
-
-  ['keyEvents', 'scoringPlays', 'details'].forEach(function(k) {
-    if (Array.isArray(summary[k])) summary[k].forEach(function(x) { parseEventItem(x, false); });
-  });
-  if (Array.isArray(comp.details)) comp.details.forEach(function(x) { parseEventItem(x, false); });
-  ['commentary', 'plays'].forEach(function(k) {
-    if (Array.isArray(summary[k])) summary[k].forEach(function(x) { parseEventItem(x, true); });
-  });
-
-  eventsList.sort(function(a, b) { return a.sort_minute - b.sort_minute; });
-  return eventsList;
-}
 
 window.filterMatchTimeline = function(filterType, btnEl) {
+  window._activeEventsFilter = filterType || 'all';
   document.querySelectorAll('.dp-ev-filter-pill').forEach(function(b) {
     b.classList.remove('active');
   });
@@ -1834,7 +1571,7 @@ function renderMatchEventsItems(events) {
   }).join('');
 }
 
-async function loadMatchEvents() {
+async function loadMatchEvents(silent) {
   var container = document.getElementById('tm-events-content');
   var m = window.activeMatchModalData;
   if (!container || !m) return;
@@ -1845,7 +1582,12 @@ async function loadMatchEvents() {
     return;
   }
 
-  container.innerHTML = '<div class="loading-state" style="padding:28px 0;">جاري جلب مجريات وأحداث اللقاء...</div>';
+  var scrollBody = document.getElementById('tm-modal-scroll-body');
+  var prevScroll = scrollBody ? scrollBody.scrollTop : 0;
+
+  if (!silent) {
+    container.innerHTML = '<div class="loading-state" style="padding:28px 0;">جاري جلب مجريات وأحداث اللقاء...</div>';
+  }
 
   var events = [];
   try {
@@ -1856,24 +1598,25 @@ async function loadMatchEvents() {
     }
   } catch (e) {}
 
-  if (events.length === 0) {
-    try { events = await fetchEventsDirectlyFromESPN(m); } catch (e) {}
-  }
+  
 
   if (reqToken !== window._matchModalToken) return;
   window.currentMatchEventsCache = events;
 
+  var activeF = window._activeEventsFilter || 'all';
   container.innerHTML =
     '<div class="dp-ev-filters">' +
-      '<button type="button" class="dp-ev-filter-pill active" onclick="filterMatchTimeline(\'all\', this)">الكل (' + events.length + ')</button>' +
-      '<button type="button" class="dp-ev-filter-pill" onclick="filterMatchTimeline(\'goals\', this)">الأهداف و VAR</button>' +
-      '<button type="button" class="dp-ev-filter-pill" onclick="filterMatchTimeline(\'chances\', this)">القوائم والفرص</button>' +
-      '<button type="button" class="dp-ev-filter-pill" onclick="filterMatchTimeline(\'subs\', this)">التبديلات</button>' +
-      '<button type="button" class="dp-ev-filter-pill" onclick="filterMatchTimeline(\'cards\', this)">البطاقات</button>' +
+      '<button type="button" class="dp-ev-filter-pill ' + (activeF === 'all' ? 'active' : '') + '" onclick="filterMatchTimeline(\'all\', this)">الكل (' + events.length + ')</button>' +
+      '<button type="button" class="dp-ev-filter-pill ' + (activeF === 'goals' ? 'active' : '') + '" onclick="filterMatchTimeline(\'goals\', this)">الأهداف و VAR</button>' +
+      '<button type="button" class="dp-ev-filter-pill ' + (activeF === 'chances' ? 'active' : '') + '" onclick="filterMatchTimeline(\'chances\', this)">القوائم والفرص</button>' +
+      '<button type="button" class="dp-ev-filter-pill ' + (activeF === 'subs' ? 'active' : '') + '" onclick="filterMatchTimeline(\'subs\', this)">التبديلات</button>' +
+      '<button type="button" class="dp-ev-filter-pill ' + (activeF === 'cards' ? 'active' : '') + '" onclick="filterMatchTimeline(\'cards\', this)">البطاقات</button>' +
     '</div>' +
     '<div id="tm-events-timeline-list" class="dp-ev-list"></div>';
 
-  renderMatchEventsItems(events);
+  var activeBtn = container.querySelector('.dp-ev-filter-pill.active');
+  window.filterMatchTimeline(activeF, activeBtn);
+  if (silent && scrollBody) scrollBody.scrollTop = prevScroll;
 }
 
 // =========================================================

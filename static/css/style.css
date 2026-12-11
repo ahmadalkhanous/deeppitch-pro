@@ -4022,21 +4022,38 @@ header p {
   margin-top: 3px;
 }
 
-/* Smart Mobile Ordering: Calendar -> Featured Match -> Filters -> Matches -> News */
+/* Smart Mobile Ordering: Full-Width Stack on Mobile & Tablet */
 @media (max-width: 960px) {
   .dp-home-grid {
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
     gap: 12px;
+    width: 100%;
   }
   .dp-home-main,
   .dp-home-sidebar {
-    display: contents;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    position: static;
+    width: 100%;
+    min-width: 0;
   }
-  .dp-mc-header-card { order: 1; margin-bottom: 0; }
-  #today-filters-bar { order: 2; }
-  #today-matches-container { order: 3; }
-  #today-highlights-strip { order: 4; }
+  .dp-mc-header-card,
+  #today-filters-bar,
+  #today-matches-container,
+  #today-highlights-strip,
+  .dp-league-card,
+  .dp-side-card {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .dp-mc-header-card,
+  .dp-mc-filter-bar {
+    margin-bottom: 0;
+  }
 }
 
 @media (max-width: 600px) {
@@ -4062,6 +4079,11 @@ header p {
   .dp-mc-filter-bar {
     flex-wrap: wrap;
     gap: 8px;
+    width: 100%;
+  }
+  .dp-filter-pills {
+    flex: 1 1 100%;
+    width: 100%;
   }
   .dp-league-select {
     width: 100%;
@@ -5065,11 +5087,17 @@ header p {
   background: linear-gradient(180deg, #0d3b26 0%, #145335 50%, #0d3b26 100%);
 }
 
+[data-theme="light"] .dp-pitch-hdr {
+  background: rgba(9, 13, 22, 0.88);
+  border-bottom-color: rgba(255, 255, 255, 0.14);
+}
+
 [data-theme="light"] .dp-pitch-hdr span,
+[data-theme="light"] .dp-pitch-hdr .hub-badge,
 [data-theme="light"] .dp-pitch-name,
 [data-theme="light"] .dp-pitch-circle,
 [data-theme="light"] .dp-bench-chip {
-  color: #f8fafc;
+  color: #f8fafc !important;
 }
 
 [data-theme="light"] .dp-pitch-bench {
@@ -5681,4 +5709,779 @@ header p {
 #tm-bar-cards-h,
 #tm-bar-cards-a {
   transition: width 0.45s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* تنسيق أيقونات الشريط السفلي الملونة */
+/* ==========================================================================
+   Pro Interactive Sports Calendar (Week Arrows + Month Grid Popover)
+   ========================================================================== */
+.dp-cal-month-btn {
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 11px;
+  background: var(--surface-inset);
+  border: 1px solid var(--card-border-strong);
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: var(--transition);
+}
+
+.dp-cal-month-btn:hover,
+.dp-cal-month-btn.is-active {
+  border-color: var(--accent-green);
+  color: var(--accent-green);
+  background: var(--accent-green-soft);
+}
+
+.dp-today-jump-btn {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-green-soft);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: var(--accent-green);
+  font-size: 0.73rem;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: var(--transition);
+}
+
+.dp-today-jump-btn:hover {
+  background: var(--accent-green);
+  color: #04130c;
+}
+
+.dp-week-nav-shell {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) 32px;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+}
+
+.dp-week-arrow-btn {
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 10px;
+  background: var(--surface-inset);
+  border: 1px solid var(--card-border);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 1rem;
+  font-weight: 800;
+  transition: var(--transition);
+}
+
+.dp-week-arrow-btn:hover {
+  border-color: var(--accent-green);
+  color: var(--accent-green);
+  background: var(--accent-green-soft);
+}
+
+.dp-month-cal-panel {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--surface-inset);
+  border: 1px solid var(--card-border-strong);
+  border-radius: 14px;
+  animation: dpGoalSlideIn 0.2s ease;
+}
+
+.dp-mcal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--card-border);
+}
+
+.dp-mcal-title {
+  font-size: 0.9rem;
+  font-weight: 900;
+  color: var(--text);
+}
+
+.dp-mcal-weekdays,
+.dp-mcal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  text-align: center;
+}
+
+.dp-mcal-weekdays {
+  margin-bottom: 6px;
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: var(--muted);
+}
+
+.dp-mcal-day {
+  height: 36px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.dp-mcal-day:hover {
+  border-color: var(--accent-green);
+  color: var(--text);
+}
+
+.dp-mcal-day.is-today:not(.is-selected) {
+  border-color: var(--accent-green);
+  color: var(--accent-green);
+  font-weight: 900;
+}
+
+.dp-mcal-day.is-selected {
+  background: var(--accent-green);
+  border-color: var(--accent-green);
+  color: #04130c;
+  font-weight: 900;
+}
+
+[data-theme="light"] .dp-mcal-day.is-selected,
+[data-theme="light"] .dp-today-jump-btn:hover {
+  color: #ffffff;
+}
+
+.dp-mcal-quickbar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--card-border);
+}
+
+.dp-mcal-quick-btn {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  color: var(--text-secondary);
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  font-size: 0.73rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.dp-mcal-quick-btn:hover,
+.dp-mcal-quick-btn.is-accent {
+  border-color: var(--accent-green);
+  color: var(--accent-green);
+  background: var(--accent-green-soft);
+  font-weight: 800;
+}
+
+@media (max-width: 600px) {
+  .dp-week-nav-shell {
+    grid-template-columns: 26px minmax(0, 1fr) 26px;
+    gap: 4px;
+  }
+  .dp-week-arrow-btn {
+    min-width: 26px;
+    border-radius: 8px;
+  }
+  .dp-cal-month-btn {
+    height: 34px;
+    padding: 0 9px;
+    font-size: 0.72rem;
+  }
+  .dp-mcal-day {
+    height: 34px;
+    font-size: 0.78rem;
+  }
+}
+
+/* ==========================================================================
+   Full Scorers & Assists Tabbed Panel (Dark & Light Mode Ready)
+   ========================================================================== */
+.dp-leaders-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.dp-leaders-tabs {
+  margin-bottom: 0;
+  padding: 4px;
+}
+
+.dp-leaders-tabs .dp-subtab-btn {
+  padding: 7px 10px;
+  font-size: 0.8rem;
+  gap: 6px;
+}
+
+.dp-leaders-count {
+  font-size: 0.7rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  border: 1px solid var(--card-border);
+}
+
+.dp-leaders-tabs .dp-subtab-btn.active .dp-leaders-count {
+  background: var(--accent-green-soft);
+  color: var(--accent-green);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.dp-leaders-search-input {
+  width: 100%;
+  background: var(--surface-inset);
+  border: 1px solid var(--card-border-strong);
+  color: var(--text);
+  padding: 7px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 0.78rem;
+  font-weight: 600;
+  outline: none;
+  transition: var(--transition);
+}
+
+.dp-leaders-search-input:focus {
+  border-color: var(--accent-green);
+}
+
+.dp-leaders-summary-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-weight: 700;
+  padding: 2px 4px;
+}
+
+.dp-leaders-summary-bar strong {
+  color: var(--text);
+}
+
+.dp-leaders-scroll-list {
+  max-height: 760px;
+  overflow-y: auto;
+  padding-left: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 960px) {
+  .dp-leaders-scroll-list {
+    max-height: none;
+    overflow-y: visible;
+    padding-left: 0;
+  }
+}
+
+.dp-leader-player-info {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dp-leader-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.dp-leader-name {
+  font-weight: 800;
+  font-size: 0.88rem;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-leader-sub {
+  font-size: 0.73rem;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.dp-leader-team {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-leader-extra {
+  font-size: 0.69rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dp-leader-stat {
+  font-size: 1.12rem;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-right: 8px;
+}
+
+.dp-leader-unit {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.dp-leader-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: top center;
+  flex-shrink: 0;
+  background: var(--surface-inset);
+  border: 1.5px solid var(--card-border-strong);
+}
+
+
+/* ==========================================================================
+   Phase 5: Player vs Player Radar & Injuries / Absences Panel
+   ========================================================================== */
+.dp-pvp-avatar {
+  width: 68px !important;
+  height: 68px !important;
+  border-radius: 50%;
+  object-fit: cover !important;
+  object-position: top center;
+  border: 2.5px solid var(--accent-green);
+  background: var(--surface-inset);
+}
+
+.dp-absences-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.dp-abs-col {
+  background: var(--surface-inset);
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.dp-abs-col-hdr {
+  font-size: 0.78rem;
+  font-weight: 800;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--card-border);
+}
+
+.dp-abs-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--card-border);
+}
+
+.dp-abs-pill {
+  font-size: 0.66rem;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .dp-absences-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   Phase 6: Rich League Dropdown (with Official Logos) & Smart Calendar UX
+   ========================================================================== */
+
+/* 1. شريط التنقل اليومي المباشر + شريط الـ 15 يوماً القابل للسحب */
+.dp-cal-nav-bar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.dp-cal-step-btn {
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 11px;
+  background: var(--surface-inset);
+  border: 1px solid var(--card-border-strong);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: var(--transition);
+}
+
+.dp-cal-step-btn:hover {
+  border-color: var(--accent-green);
+  color: var(--accent-green);
+  background: var(--accent-green-soft);
+}
+
+.dp-cal-center-btn {
+  height: 38px;
+  width: 100%;
+  padding: 0 14px;
+  border-radius: 11px;
+  background: var(--surface-inset);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+  transition: var(--transition);
+}
+
+.dp-cal-center-btn:hover {
+  border-color: var(--accent-green);
+  background: var(--accent-green-soft);
+  color: var(--accent-green);
+}
+
+.dp-cal-center-btn span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-quick-days-strip {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  padding: 2px 1px;
+}
+
+.dp-quick-days-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.dp-qday-btn {
+  flex: 0 0 64px;
+  min-height: 54px;
+  background: var(--surface-inset);
+  border: 1px solid var(--card-border);
+  border-radius: 11px;
+  padding: 5px 4px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  color: var(--muted);
+  transition: var(--transition);
+}
+
+.dp-qday-btn:hover {
+  border-color: var(--card-border-strong);
+  color: var(--text);
+  background: var(--card-hover);
+}
+
+.dp-qday-btn.is-today:not(.active) {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: var(--accent-green);
+}
+
+.dp-qday-btn.active {
+  background: var(--accent-green);
+  border-color: var(--accent-green);
+  color: #04130c;
+  box-shadow: 0 4px 12px rgba(16, 185, 129, 0.28);
+}
+
+[data-theme="light"] .dp-qday-btn.active {
+  color: #ffffff;
+}
+
+.dp-qday-name {
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.dp-qday-num {
+  font-size: 0.94rem;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.dp-qday-mon {
+  font-size: 0.6rem;
+  font-weight: 800;
+  opacity: 0.85;
+  line-height: 1.1;
+}
+
+/* 2. نافذة الروزنامة العائمة (اختيار الشهر والسنة مباشرة) */
+.dp-cal-modal-box {
+  max-width: 440px;
+}
+
+.dp-mcal-modal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--card-border);
+}
+
+.dp-mcal-selects {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  justify-content: center;
+}
+
+.dp-mcal-select {
+  background: var(--card);
+  border: 1px solid var(--card-border-strong);
+  color: var(--text);
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: 0.84rem;
+  font-weight: 800;
+  outline: none;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.dp-mcal-select:focus {
+  border-color: var(--accent-green);
+}
+
+/* 3. القائمة المنسدلة المخصصة للدوريات (بالشعارات الرسمية) */
+.dp-league-dd {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.dp-league-dd-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--card);
+  border: 1px solid var(--card-border-strong);
+  color: var(--text);
+  padding: 5px 12px;
+  min-height: 36px;
+  border-radius: var(--radius-pill);
+  font-size: 0.77rem;
+  font-weight: 800;
+  cursor: pointer;
+  max-width: 235px;
+  transition: var(--transition);
+}
+
+.dp-league-dd-trigger:hover,
+.dp-league-dd.is-open .dp-league-dd-trigger,
+.dp-league-dd-trigger.is-filtered {
+  border-color: var(--accent-green);
+  background: var(--card-hover);
+}
+
+.dp-ld-trigger-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.dp-ld-trigger-txt {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-league-dd-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 0.2s ease;
+}
+
+.dp-league-dd.is-open .dp-league-dd-chevron {
+  transform: rotate(180deg);
+  color: var(--accent-green);
+}
+
+.dp-league-dd-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 255px;
+  max-width: 310px;
+  max-height: 360px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg-elevated);
+  border: 1px solid var(--card-border-strong);
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: var(--shadow-lg);
+  z-index: 320;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dp-league-dd.is-open .dp-league-dd-menu {
+  display: flex;
+  animation: dpGoalSlideIn 0.16s ease;
+}
+
+.dp-league-dd-item {
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: right;
+  transition: var(--transition);
+}
+
+.dp-league-dd-item:hover {
+  background: var(--card-hover);
+  color: var(--text);
+}
+
+.dp-league-dd-item.active {
+  background: var(--accent-green-soft);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--accent-green);
+  font-weight: 800;
+}
+
+.dp-ld-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dp-ld-item-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-ld-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+  .dp-cal-step-btn {
+    padding: 0 9px;
+    height: 36px;
+  }
+  .dp-cal-step-lbl {
+    display: none;
+  }
+  .dp-cal-center-btn {
+    height: 36px;
+    font-size: 0.78rem;
+    padding: 0 10px;
+  }
+  .dp-qday-btn {
+    flex: 0 0 56px;
+    min-height: 50px;
+  }
+  .dp-league-dd {
+    width: 100%;
+  }
+  .dp-league-dd-trigger {
+    width: 100%;
+    max-width: none;
+  }
+  .dp-league-dd-menu {
+    left: 0;
+    right: 0;
+    min-width: 0;
+    max-width: none;
+    max-height: 55vh;
+  }
 }
